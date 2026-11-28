@@ -11,9 +11,12 @@ package io.debezium.server.iceberg;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -32,6 +35,7 @@ import java.util.concurrent.Semaphore;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -47,10 +51,14 @@ class IcebergChangeConsumerGroupByTableTest {
   private DebeziumConfig debeziumConfig;
   private Catalog catalog;
   private IcebergTableOperator tableOperator;
+  private DefaultIcebergTableMapper tableMapper;
   private IcebergChangeConsumer consumer;
+  private String previousFormat;
 
   @BeforeEach
   void setUp() throws Exception {
+    previousFormat = IcebergChangeConsumer.keyValueChangeEventFormat;
+
     icebergConfig = mock(IcebergConfig.class);
     debeziumConfig = mock(DebeziumConfig.class);
     GlobalConfig globalConfig = mock(GlobalConfig.class);
@@ -68,10 +76,11 @@ class IcebergChangeConsumerGroupByTableTest {
 
     JsonEventConverter.initializeStaticSerdes();
 
-    DefaultIcebergTableMapper mapper = new DefaultIcebergTableMapper();
+    DefaultIcebergTableMapper realMapper = new DefaultIcebergTableMapper();
     Field configField = DefaultIcebergTableMapper.class.getDeclaredField("config");
     configField.setAccessible(true);
-    configField.set(mapper, globalConfig);
+    configField.set(realMapper, globalConfig);
+    tableMapper = spy(realMapper);
 
     catalog = mock(Catalog.class);
     tableOperator = mock(IcebergTableOperator.class);
@@ -80,11 +89,19 @@ class IcebergChangeConsumerGroupByTableTest {
     consumer.config = globalConfig;
     consumer.icebergCatalog = catalog;
     consumer.icebergTableOperator = tableOperator;
-    consumer.tableMapper = mapper;
+    consumer.tableMapper = tableMapper;
     consumer.batchSizeWait = new NoBatchSizeWait();
     setField(consumer, "numConcurrentUploads", 1);
     setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
     IcebergChangeConsumer.keyValueChangeEventFormat = "json";
+  }
+
+  @AfterEach
+  void tearDown() {
+    IcebergChangeConsumer.keyValueChangeEventFormat = previousFormat;
+    if (consumer != null) {
+      consumer.close();
+    }
   }
 
   @ParameterizedTest
@@ -101,16 +118,33 @@ class IcebergChangeConsumerGroupByTableTest {
     Table mockTable = mock(Table.class);
     when(catalog.loadTable(expectedId)).thenReturn(mockTable);
 
-    BatchEvent shard1 = createBatchEvent("inventory.orders_shard1", 1);
-    BatchEvent shard2 = createBatchEvent("inventory.orders_shard2", 2);
+    BatchEvent shard1First = createBatchEvent("inventory.orders_shard1", 1);
+    BatchEvent shard2First = createBatchEvent("inventory.orders_shard2", 2);
+    BatchEvent shard1Second = createBatchEvent("inventory.orders_shard1", 3);
+    BatchEvent shard2Second = createBatchEvent("inventory.orders_shard2", 4);
 
-    consumer.handle(createCapturingEvents(List.of(shard1, shard2)));
+    consumer.handle(
+        createCapturingEvents(List.of(shard1First, shard2First, shard1Second, shard2Second)));
+
+    verify(catalog, times(1)).loadTable(expectedId);
+    verify(tableMapper, times(1)).mapDestination("inventory.orders_shard1");
+    verify(tableMapper, times(1)).mapDestination("inventory.orders_shard2");
 
     ArgumentCaptor<List<EventConverter>> eventsCaptor = ArgumentCaptor.forClass(List.class);
-    verify(tableOperator, times(1)).addToTable(any(Table.class), eventsCaptor.capture());
-    assertEquals(2, eventsCaptor.getValue().size());
-    verify(shard1, times(1)).commit();
-    verify(shard2, times(1)).commit();
+    verify(tableOperator, times(1)).addToTable(eq(mockTable), eventsCaptor.capture());
+    List<EventConverter> captured = eventsCaptor.getValue();
+    assertEquals(4, captured.size());
+    assertEquals(
+        List.of(
+            "inventory.orders_shard1",
+            "inventory.orders_shard2",
+            "inventory.orders_shard1",
+            "inventory.orders_shard2"),
+        captured.stream().map(EventConverter::destination).toList());
+    verify(shard1First, times(1)).commit();
+    verify(shard2First, times(1)).commit();
+    verify(shard1Second, times(1)).commit();
+    verify(shard2Second, times(1)).commit();
   }
 
   @Test
@@ -122,7 +156,50 @@ class IcebergChangeConsumerGroupByTableTest {
     BatchEvent heartbeat = createBatchEvent("__debezium-heartbeat.testc", 1);
     consumer.handle(createCapturingEvents(List.of(heartbeat)));
 
+    verify(tableMapper, never()).mapDestination(anyString());
     verify(tableOperator, never()).addToTable(any(Table.class), anyList());
+    verify(heartbeat, times(1)).commit();
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testMixedHeartbeatAndDataBatchSkipsOnlyHeartbeat() throws Exception {
+    when(debeziumConfig.isHeartbeatTopic("__debezium-heartbeat.testc")).thenReturn(true);
+
+    TableIdentifier expectedId = TableIdentifier.of(NAMESPACE, "debeziumcdc_inventory_orders");
+    Table mockTable = mock(Table.class);
+    when(catalog.loadTable(expectedId)).thenReturn(mockTable);
+
+    BatchEvent heartbeat = createBatchEvent("__debezium-heartbeat.testc", 1);
+    BatchEvent dataEvent = createBatchEvent("inventory.orders_shard1", 2);
+
+    consumer.handle(createCapturingEvents(List.of(heartbeat, dataEvent)));
+
+    verify(tableMapper, never()).mapDestination("__debezium-heartbeat.testc");
+    verify(tableMapper, times(1)).mapDestination("inventory.orders_shard1");
+
+    ArgumentCaptor<List<EventConverter>> eventsCaptor = ArgumentCaptor.forClass(List.class);
+    verify(tableOperator, times(1)).addToTable(eq(mockTable), eventsCaptor.capture());
+    assertEquals(1, eventsCaptor.getValue().size());
+    assertEquals("inventory.orders_shard1", eventsCaptor.getValue().get(0).destination());
+    verify(heartbeat, times(1)).commit();
+    verify(dataEvent, times(1)).commit();
+  }
+
+  @Test
+  void testHeartbeatConsumedWhenSkipDisabled() throws Exception {
+    when(debeziumConfig.topicHeartbeatSkipConsuming()).thenReturn(false);
+    when(debeziumConfig.isHeartbeatTopic("__debezium-heartbeat.testc")).thenReturn(true);
+
+    TableIdentifier expectedId =
+        TableIdentifier.of(NAMESPACE, "debeziumcdc___debezium-heartbeat_testc");
+    Table mockTable = mock(Table.class);
+    when(catalog.loadTable(expectedId)).thenReturn(mockTable);
+
+    BatchEvent heartbeat = createBatchEvent("__debezium-heartbeat.testc", 1);
+    consumer.handle(createCapturingEvents(List.of(heartbeat)));
+
+    verify(tableOperator, times(1)).addToTable(eq(mockTable), anyList());
     verify(heartbeat, times(1)).commit();
   }
 
@@ -135,11 +212,15 @@ class IcebergChangeConsumerGroupByTableTest {
 
   private static BatchEvent createBatchEvent(String destination, int id) {
     String key =
-        "{\"schema\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false},\"payload\":{\"id\":"
+        "{\"schema\":{\"type\":\"struct\",\"name\":\""
+            + destination
+            + ".Key\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false},\"payload\":{\"id\":"
             + id
             + "}}";
     String val =
-        "{\"schema\":{\"type\":\"struct\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false},\"payload\":{\"id\":"
+        "{\"schema\":{\"type\":\"struct\",\"name\":\""
+            + destination
+            + ".Value\",\"fields\":[{\"type\":\"int32\",\"optional\":false,\"field\":\"id\"}],\"optional\":false},\"payload\":{\"id\":"
             + id
             + "}}";
     BatchEvent event = mock(BatchEvent.class);

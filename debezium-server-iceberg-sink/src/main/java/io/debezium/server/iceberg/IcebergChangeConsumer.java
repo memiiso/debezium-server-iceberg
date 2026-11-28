@@ -32,6 +32,7 @@ import jakarta.inject.Named;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -138,14 +139,16 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
     Instant start = Instant.now();
 
+    final boolean skipHeartbeats = config.debezium().topicHeartbeatSkipConsuming();
+    final Map<String, TableIdentifier> destinationCache = new HashMap<>();
+
     // Filter skipped heartbeat events and group events by mapped TableIdentifier (per iceberg
     // table)
     Map<TableIdentifier, List<EventConverter>> result =
         events.records().stream()
             .filter(
                 (BatchEvent e) ->
-                    !(config.debezium().isHeartbeatTopic(e.destination())
-                        && config.debezium().topicHeartbeatSkipConsuming()))
+                    !(skipHeartbeats && config.debezium().isHeartbeatTopic(e.destination())))
             .map(
                 (BatchEvent e) -> {
                   return switch (keyValueChangeEventFormat) {
@@ -158,7 +161,9 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                 })
             .collect(
                 Collectors.groupingBy(
-                    e -> mapDestination(e.destination()), LinkedHashMap::new, Collectors.toList()));
+                    e -> destinationCache.computeIfAbsent(e.destination(), this::mapDestination),
+                    LinkedHashMap::new,
+                    Collectors.toList()));
 
     // consume list of events for each destination table
     if (!result.isEmpty()) {
