@@ -19,6 +19,9 @@ import io.debezium.server.iceberg.converter.StructEventConverter;
 import io.debezium.server.iceberg.converter.geospatial.GeospatialTypes;
 import io.debezium.server.iceberg.mapper.IcebergTableMapper;
 import io.debezium.server.iceberg.tableoperator.IcebergTableOperator;
+import io.debezium.server.iceberg.transaction.BatchTransaction;
+import io.debezium.server.iceberg.transaction.MultiTableTransaction;
+import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import io.debezium.util.Clock;
 import io.debezium.util.Strings;
 import io.debezium.util.Threads;
@@ -54,6 +57,7 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.rest.RESTCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -104,6 +108,16 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
     icebergCatalog =
         CatalogUtil.buildIcebergCatalog(
             config.iceberg().catalogName(), config.iceberg().icebergConfigs(), hadoopConf);
+    if (config.iceberg().multiTableTransaction()) {
+      if (!(icebergCatalog instanceof RESTCatalog)) {
+        throw new DebeziumException(
+            "Multi-table transaction (debezium.sink.iceberg.multi-table-transaction=true) requires a RESTCatalog, but found: "
+                + (icebergCatalog == null ? "null" : icebergCatalog.getClass().getName()));
+      }
+      LOGGER.info(
+          "Multi-table transaction enabled; ensure Debezium synchronous offset commits are configured "
+              + "(e.g., AlwaysCommitOffsetPolicy or offset.flush.interval.ms=0) to minimize replay duplicates on restart.");
+    }
     batchSizeWait =
         IcebergUtil.selectInstance(batchSizeWaitInstances, config.batch().batchSizeWaitName());
     batchSizeWait.initizalize();
@@ -167,10 +181,13 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
 
     // consume list of events for each destination table
     if (!result.isEmpty()) {
-      if (numConcurrentUploads > 1) {
-        this.processTablesInParallel(result);
-      } else {
-        this.processTablesSequentially(result);
+      try (BatchTransaction tx = openTransaction()) {
+        if (numConcurrentUploads > 1) {
+          this.processTablesInParallel(result, tx);
+        } else {
+          this.processTablesSequentially(result, tx);
+        }
+        tx.commit();
       }
     }
 
@@ -185,29 +202,40 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
         events.records().size(), (int) Duration.between(start, Instant.now()).toMillis());
   }
 
+  protected BatchTransaction openTransaction() {
+    if (config.iceberg().multiTableTransaction()) {
+      return new MultiTableTransaction((RESTCatalog) icebergCatalog);
+    }
+    return SingleTableTransaction.INSTANCE;
+  }
+
   /**
    * Processes events for each destination table sequentially in a single thread.
    *
    * @param eventsByTable A map where keys are destination table identifiers and values are lists of
    *     events for that table.
+   * @param tx Active batch transaction.
    */
-  private void processTablesSequentially(Map<TableIdentifier, List<EventConverter>> eventsByTable) {
+  private void processTablesSequentially(
+      Map<TableIdentifier, List<EventConverter>> eventsByTable, BatchTransaction tx) {
     for (Map.Entry<TableIdentifier, List<EventConverter>> tableEvents : eventsByTable.entrySet()) {
       Table icebergTable =
-          this.loadIcebergTable(tableEvents.getKey(), tableEvents.getValue().get(0));
-      icebergTableOperator.addToTable(icebergTable, tableEvents.getValue());
+          tx.enlist(
+              tableEvents.getKey(),
+              this.loadIcebergTable(tableEvents.getKey(), tableEvents.getValue().get(0)));
+      icebergTableOperator.addToTable(icebergTable, tableEvents.getValue(), tx);
     }
   }
-
-  // In IcebergChangeConsumer.java
 
   /**
    * Processes events for each destination table in parallel using a virtual thread pool.
    *
    * @param eventsByTable A map where keys are destination table identifiers and values are lists of
    *     events for that table.
+   * @param tx Active batch transaction.
    */
-  private void processTablesInParallel(Map<TableIdentifier, List<EventConverter>> eventsByTable)
+  private void processTablesInParallel(
+      Map<TableIdentifier, List<EventConverter>> eventsByTable, BatchTransaction tx)
       throws InterruptedException {
     List<Callable<Void>> tasks = new ArrayList<>();
     for (Map.Entry<TableIdentifier, List<EventConverter>> tableEvents : eventsByTable.entrySet()) {
@@ -227,8 +255,10 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                   tableEvents.getKey());
 
               Table icebergTable =
-                  this.loadIcebergTable(tableEvents.getKey(), tableEvents.getValue().get(0));
-              icebergTableOperator.addToTable(icebergTable, tableEvents.getValue());
+                  tx.enlist(
+                      tableEvents.getKey(),
+                      this.loadIcebergTable(tableEvents.getKey(), tableEvents.getValue().get(0)));
+              icebergTableOperator.addToTable(icebergTable, tableEvents.getValue(), tx);
               return null; // Callable must return a value
             } catch (InterruptedException e) {
               Thread.currentThread().interrupt(); // Restore interrupted status

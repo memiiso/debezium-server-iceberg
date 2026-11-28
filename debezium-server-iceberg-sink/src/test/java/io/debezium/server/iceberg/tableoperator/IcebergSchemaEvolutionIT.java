@@ -18,6 +18,7 @@ import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.testresources.CatalogNessie;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
+import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
@@ -96,7 +97,8 @@ class IcebergSchemaEvolutionIT extends BaseTest {
 
     // Step 1: Create the table with the legacy schema (long for timestamp).
     Table legacyTable = createIcebergTableFromEvent(legacyEvent);
-    icebergTableOperator.addToTable(legacyTable, List.of(legacyEvent));
+    icebergTableOperator.addToTable(
+        legacyTable, List.of(legacyEvent), SingleTableTransaction.INSTANCE);
 
     List<DataFile> legacyDataFiles = getDataFiles(legacyTable);
     assertEquals(1, legacyDataFiles.size(), "Expected one data file after initial write.");
@@ -106,7 +108,8 @@ class IcebergSchemaEvolutionIT extends BaseTest {
         assertThrows(
             IllegalArgumentException.class,
             () -> {
-              icebergTableOperator.addToTable(legacyTable, List.of(modernEvent));
+              icebergTableOperator.addToTable(
+                  legacyTable, List.of(modernEvent), SingleTableTransaction.INSTANCE);
             },
             "Writing the new event should fail due to a type change.");
     assertTrue(
@@ -127,7 +130,8 @@ class IcebergSchemaEvolutionIT extends BaseTest {
 
     // Step 4: Now, consume the new event. The consumer will add the timestamp field
     // with the correct 'timestamp' type, successfully evolving the schema.
-    icebergTableOperator.addToTable(legacyTable, List.of(modernEvent));
+    icebergTableOperator.addToTable(
+        legacyTable, List.of(modernEvent), SingleTableTransaction.INSTANCE);
 
     // Verify the data and schema after evolution.
     List<Record> records = Lists.newArrayList(getTableDataV2("test"));

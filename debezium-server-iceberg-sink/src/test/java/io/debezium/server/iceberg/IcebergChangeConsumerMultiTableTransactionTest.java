@@ -1,0 +1,735 @@
+/*
+ *
+ *  * Copyright memiiso Authors.
+ *  *
+ *  * Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ */
+
+package io.debezium.server.iceberg;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.google.common.collect.Lists;
+import io.debezium.DebeziumException;
+import io.debezium.openlineage.DebeziumOpenLineageEmitter;
+import io.debezium.runtime.BatchEvent;
+import io.debezium.runtime.CapturingEvents;
+import io.debezium.server.iceberg.batchsizewait.NoBatchSizeWait;
+import io.debezium.server.iceberg.converter.JsonEventConverter;
+import io.debezium.server.iceberg.deduplication.RetainLastBatchDeduplicator;
+import io.debezium.server.iceberg.mapper.DefaultIcebergTableMapper;
+import io.debezium.server.iceberg.tableoperator.IcebergTableOperator;
+import io.debezium.server.iceberg.tableoperator.IcebergTableWriterFactory;
+import io.debezium.server.iceberg.transaction.BatchTransaction;
+import io.debezium.server.iceberg.transaction.MultiTableTransaction;
+import io.debezium.server.iceberg.transaction.SingleTableTransaction;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableCommit;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.BaseTaskWriter;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.WriteResult;
+import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.types.Types;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
+
+/**
+ * Unit tests for {@link MultiTableTransaction} and {@link IcebergChangeConsumer} multi-table batch
+ * transactions covering real-world CDC scenarios, rollback, and staged-file cleanup.
+ */
+class IcebergChangeConsumerMultiTableTransactionTest {
+
+  private static final String NAMESPACE = "default";
+
+  @TempDir Path tempDir;
+
+  private TestRestCatalog restCatalog;
+  private GlobalConfig globalConfig;
+  private IcebergConfig icebergConfig;
+  private DebeziumConfig debeziumConfig;
+  private IcebergTableOperator tableOperator;
+  private IcebergChangeConsumer consumer;
+
+  @BeforeEach
+  void setUp() throws Exception {
+    restCatalog = new TestRestCatalog(tempDir.resolve("warehouse"));
+    restCatalog.createNamespace(Namespace.of(NAMESPACE), Map.of());
+
+    icebergConfig = mock(IcebergConfig.class);
+    debeziumConfig = mock(DebeziumConfig.class);
+    globalConfig = mock(GlobalConfig.class);
+
+    lenient().when(globalConfig.iceberg()).thenReturn(icebergConfig);
+    lenient().when(globalConfig.debezium()).thenReturn(debeziumConfig);
+    lenient().when(globalConfig.batch()).thenReturn(mock(BatchConfig.class));
+
+    lenient().when(icebergConfig.namespace()).thenReturn(NAMESPACE);
+    lenient().when(icebergConfig.tablePrefix()).thenReturn(Optional.of("debeziumcdc_"));
+    lenient().when(icebergConfig.destinationRegexp()).thenReturn(Optional.empty());
+    lenient().when(icebergConfig.destinationRegexpReplace()).thenReturn(Optional.empty());
+    lenient().when(icebergConfig.createIdentifierFields()).thenReturn(true);
+    lenient().when(icebergConfig.writeFormat()).thenReturn("parquet");
+    lenient().when(icebergConfig.formatVersion()).thenReturn("2");
+    lenient().when(icebergConfig.allowFieldAddition()).thenReturn(true);
+    lenient().when(icebergConfig.keepDeletes()).thenReturn(true);
+    lenient().when(icebergConfig.cdcOpField()).thenReturn("__op");
+    lenient().when(icebergConfig.cdcSourceTsField()).thenReturn(Optional.of("__source_ts_ns"));
+    lenient().when(icebergConfig.multiTableTransaction()).thenReturn(true);
+    lenient().when(icebergConfig.partitionBy()).thenReturn(Optional.empty());
+    lenient().when(icebergConfig.partitionByForTable(anyString())).thenReturn(List.of());
+    lenient().when(icebergConfig.useDv()).thenReturn(Optional.empty());
+
+    lenient().when(debeziumConfig.keyValueChangeEventFormat()).thenReturn("json");
+    lenient().when(debeziumConfig.eventSchemaEnabled()).thenReturn(true);
+    lenient().when(debeziumConfig.isEventFlatteningEnabled()).thenReturn(true);
+    lenient().when(debeziumConfig.topicHeartbeatSkipConsuming()).thenReturn(true);
+
+    JsonEventConverter.initializeStaticSerdes();
+
+    IcebergTableWriterFactory writerFactory = new IcebergTableWriterFactory();
+    setField(writerFactory, "config", globalConfig);
+
+    tableOperator = spy(new IcebergTableOperator());
+    setField(tableOperator, "config", globalConfig);
+    setField(tableOperator, "writerFactory", writerFactory);
+    setField(tableOperator, "deduplicator", new RetainLastBatchDeduplicator());
+
+    DefaultIcebergTableMapper mapper = new DefaultIcebergTableMapper();
+    setField(mapper, "config", globalConfig);
+
+    consumer = new IcebergChangeConsumer();
+    consumer.config = globalConfig;
+    consumer.icebergCatalog = restCatalog;
+    consumer.icebergTableOperator = tableOperator;
+    consumer.tableMapper = mapper;
+    consumer.batchSizeWait = new NoBatchSizeWait();
+    setField(consumer, "numConcurrentUploads", 1);
+    setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
+    IcebergChangeConsumer.keyValueChangeEventFormat = "json";
+  }
+
+  @Test
+  void testFailFastWhenCatalogIsNotRestCatalog() {
+    when(icebergConfig.catalogName()).thenReturn("in-memory");
+    when(icebergConfig.icebergConfigs())
+        .thenReturn(
+            Map.of(
+                CatalogProperties.CATALOG_IMPL,
+                InMemoryCatalog.class.getName(),
+                CatalogProperties.WAREHOUSE_LOCATION,
+                tempDir.resolve("wh2").toString()));
+
+    DebeziumException ex = assertThrows(DebeziumException.class, consumer::connect);
+    assertTrue(ex.getMessage().contains("RESTCatalog"));
+    assertThrows(NullPointerException.class, () -> new MultiTableTransaction(null));
+  }
+
+  @Test
+  void testSequentialAndParallelAtomicCommitWithDeterministicOrder() throws Exception {
+    BatchEvent zEvent = createBatchEvent("z_orders", 10, "Order-10", 101L);
+    BatchEvent aEvent = createBatchEvent("a_customers", 1, "Alice", 102L);
+    consumer.handle(createCapturingEvents(List.of(zEvent, aEvent)));
+
+    assertEquals(1, restCatalog.committedBatches.size());
+    assertEquals(
+        List.of(tableId("debeziumcdc_a_customers"), tableId("debeziumcdc_z_orders")),
+        restCatalog.committedBatches.get(0).stream().map(TableCommit::identifier).toList());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_a_customers")).size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_z_orders")).size());
+    verify(zEvent, times(1)).commit();
+    verify(aEvent, times(1)).commit();
+
+    setField(consumer, "numConcurrentUploads", 4);
+    setField(consumer, "concurrencyLimiter", new Semaphore(4));
+    BatchEvent c2 = createBatchEvent("a_customers", 2, "Bob", 201L);
+    BatchEvent o2 = createBatchEvent("z_orders", 11, "Order-11", 202L);
+    BatchEvent p1 = createBatchEvent("m_products", 100, "Widget", 203L);
+    consumer.handle(createCapturingEvents(List.of(c2, o2, p1)));
+
+    assertEquals(2, restCatalog.committedBatches.size());
+    assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_a_customers")).size());
+    assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_z_orders")).size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_m_products")).size());
+    verify(c2, times(1)).commit();
+    verify(o2, times(1)).commit();
+    verify(p1, times(1)).commit();
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testMultipleTopicsMappedToSameTableCommittedOncePerBatch(boolean multiTxEnabled)
+      throws Exception {
+    when(icebergConfig.multiTableTransaction()).thenReturn(multiTxEnabled);
+    when(icebergConfig.destinationRegexp()).thenReturn(Optional.of("_shard\\d+"));
+    when(icebergConfig.destinationRegexpReplace()).thenReturn(Optional.of(""));
+
+    BatchEvent shard1 = createBatchEvent("inventory.orders_shard1", 1, "Order-1", 301L);
+    BatchEvent shard2 = createBatchEvent("inventory.orders_shard2", 2, "Order-2", 302L);
+    consumer.handle(createCapturingEvents(List.of(shard1, shard2)));
+
+    assertEquals(multiTxEnabled ? 1 : 0, restCatalog.committedBatches.size());
+    assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_inventory_orders")).size());
+    if (multiTxEnabled) {
+      verify(tableOperator, times(1))
+          .addToTable(any(Table.class), anyList(), any(MultiTableTransaction.class));
+    } else {
+      verify(tableOperator, times(1))
+          .addToTable(any(Table.class), anyList(), any(SingleTableTransaction.class));
+    }
+    verify(shard1, times(1)).commit();
+    verify(shard2, times(1)).commit();
+  }
+
+  @Test
+  void testSchemaEvolutionInsideMultiTableTransaction() throws Exception {
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+
+    BatchEvent withEmail =
+        createJsonBatchEvent(
+            "inventory.customers", 2, "Bob", "c", 200L, "email", "bob@example.com");
+    BatchEvent withNote =
+        createJsonBatchEvent("inventory.customers", 3, "Carol", "c", 201L, "note", "vip");
+    BatchEvent order = createBatchEvent("inventory.orders", 10, "Order-10", 202L);
+    consumer.handle(createCapturingEvents(List.of(withEmail, withNote, order)));
+
+    assertEquals(2, restCatalog.committedBatches.size());
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+    Table customersTable = restCatalog.loadTable(customersId);
+    assertEquals(Set.of("id"), customersTable.schema().identifierFieldNames());
+    assertNotNull(customersTable.schema().findField("email"));
+    assertNotNull(customersTable.schema().findField("note"));
+    assertEquals(3, restCatalog.readRecords(customersId).size());
+  }
+
+  @Test
+  void testMidBatchUploadFailureRollsBackAndCleansUpStagedFiles() throws Exception {
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+    Set<Path> committedFilesBefore = restCatalog.listDataAndManifestFiles();
+
+    doThrow(new DebeziumException("Simulated table 2 upload failure"))
+        .when(tableOperator)
+        .addToTable(
+            argThat((Table t) -> t.name().contains("orders")),
+            anyList(),
+            any(BatchTransaction.class));
+
+    BatchEvent b2Customer = createBatchEvent("inventory.customers", 2, "Bob", 200L);
+    BatchEvent b2Order = createBatchEvent("inventory.orders", 10, "Order-10", 201L);
+
+    assertThrows(
+        DebeziumException.class,
+        () -> consumer.handle(createCapturingEvents(List.of(b2Customer, b2Order))));
+
+    assertEquals(1, restCatalog.committedBatches.size());
+    verify(b2Customer, never()).commit();
+    verify(b2Order, never()).commit();
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_customers")).size());
+    assertEquals(committedFilesBefore, restCatalog.listDataAndManifestFiles());
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  void testStagingIoFailureInsideTransactionAlwaysAbortsWriter() throws Exception {
+    BaseTaskWriter<Record> writer = mock(BaseTaskWriter.class);
+    when(writer.complete()).thenReturn(WriteResult.builder().build());
+
+    AppendFiles appendFiles = mock(AppendFiles.class);
+    doThrow(new UncheckedIOException(new IOException("manifest write failed")))
+        .when(appendFiles)
+        .commit();
+
+    Table table = mock(Table.class);
+    when(table.name()).thenReturn("test_table");
+    when(table.schema())
+        .thenReturn(new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get())));
+    when(table.newAppend()).thenReturn(appendFiles);
+
+    IcebergTableWriterFactory writerFactory = mock(IcebergTableWriterFactory.class);
+    when(writerFactory.create(table)).thenReturn(writer);
+
+    IcebergTableOperator operator = new IcebergTableOperator();
+    setField(operator, "config", globalConfig);
+    setField(operator, "writerFactory", writerFactory);
+    when(icebergConfig.allowFieldAddition()).thenReturn(false);
+
+    BatchTransaction batchTx = mock(BatchTransaction.class);
+    when(batchTx.isStaged()).thenReturn(true);
+
+    assertThrows(DebeziumException.class, () -> operator.addToTable(table, List.of(), batchTx));
+    verify(writer).abort();
+  }
+
+  @Test
+  void testTwoPhaseRequirementAtomicityAndLifecycleGuards() throws Exception {
+    consumer.handle(
+        createCapturingEvents(
+            List.of(
+                createBatchEvent("inventory.customers", 1, "Alice", 100L),
+                createBatchEvent("inventory.orders", 10, "Order-10", 101L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+    TableIdentifier ordersId = tableId("debeziumcdc_inventory_orders");
+    long customersSnapshotBefore =
+        restCatalog.loadTable(customersId).currentSnapshot().snapshotId();
+    Set<Path> filesBeforeConflict;
+
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      assertTrue(tx.isStaged());
+      Table txCustomers = tx.enlist(customersId, restCatalog.loadTable(customersId));
+      Table txOrders = tx.enlist(ordersId, restCatalog.loadTable(ordersId));
+
+      tableOperator.addToTable(
+          restCatalog.loadTable(ordersId),
+          List.of(
+              new JsonEventConverter(
+                  createBatchEvent("inventory.orders", 11, "ConcurrentOrder", 201L), globalConfig)),
+          SingleTableTransaction.INSTANCE);
+      filesBeforeConflict = restCatalog.listDataAndManifestFiles();
+
+      tableOperator.addToTable(
+          txCustomers,
+          List.of(
+              new JsonEventConverter(
+                  createBatchEvent("inventory.customers", 2, "Bob", 200L), globalConfig)),
+          tx);
+      tableOperator.addToTable(
+          txOrders,
+          List.of(
+              new JsonEventConverter(
+                  createBatchEvent("inventory.orders", 12, "StaleOrder", 202L), globalConfig)),
+          tx);
+
+      assertThrows(CommitFailedException.class, tx::commit);
+    }
+
+    assertEquals(
+        customersSnapshotBefore, restCatalog.loadTable(customersId).currentSnapshot().snapshotId());
+    assertEquals(1, restCatalog.readRecords(customersId).size());
+    assertEquals(filesBeforeConflict, restCatalog.listDataAndManifestFiles());
+
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      tx.commit();
+      assertThrows(
+          IllegalStateException.class,
+          () -> tx.enlist(customersId, restCatalog.loadTable(customersId)));
+      assertThrows(IllegalStateException.class, () -> tx.onCommit(() -> {}));
+      assertThrows(IllegalStateException.class, tx::commit);
+      tx.close();
+      tx.close();
+      assertThrows(IllegalStateException.class, tx::commit);
+    }
+
+    try (BatchTransaction singleTx = SingleTableTransaction.INSTANCE) {
+      Table loaded = restCatalog.loadTable(customersId);
+      assertFalse(singleTx.isStaged());
+      assertSame(loaded, singleTx.enlist(customersId, loaded));
+      AtomicBoolean ran = new AtomicBoolean(false);
+      singleTx.onCommit(() -> ran.set(true));
+      assertTrue(ran.get());
+      singleTx.onCommit(
+          () -> {
+            throw new RuntimeException("ignored telemetry failure");
+          });
+      singleTx.commit();
+    }
+  }
+
+  @Test
+  void testCommitStateUnknownPreservesStagedFiles() throws Exception {
+    when(icebergConfig.openlineageEnabled()).thenReturn(true);
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+    Set<Path> filesBefore = restCatalog.listDataAndManifestFiles();
+
+    restCatalog.commitExceptions.add(
+        new CommitStateUnknownException(new RuntimeException("504 gateway timeout")));
+    BatchEvent c2 = createBatchEvent("inventory.customers", 2, "Bob", 200L);
+    try (MockedStatic<DebeziumOpenLineageEmitter> emitter =
+        mockStatic(DebeziumOpenLineageEmitter.class)) {
+      assertThrows(
+          CommitStateUnknownException.class,
+          () -> consumer.handle(createCapturingEvents(List.of(c2))));
+      emitter.verifyNoInteractions();
+    }
+    verify(c2, never()).commit();
+    assertTrue(restCatalog.listDataAndManifestFiles().size() > filesBefore.size());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"2", "3"})
+  void testUpsertModeMultiTableCommitAndRollbackCleanup(String formatVersion) throws Exception {
+    when(icebergConfig.upsert()).thenReturn(true);
+    when(icebergConfig.formatVersion()).thenReturn(formatVersion);
+
+    consumer.handle(
+        createCapturingEvents(
+            List.of(
+                createJsonBatchEvent("inventory.customers", 1, "Alice", "c", 100L, null, null),
+                createJsonBatchEvent("inventory.orders", 10, "Order-10", "c", 101L, null, null))));
+    assertEquals(1, restCatalog.committedBatches.size());
+
+    when(icebergConfig.keepDeletes()).thenReturn(false);
+    consumer.handle(
+        createCapturingEvents(
+            List.of(
+                createJsonBatchEvent(
+                    "inventory.customers", 1, "Alice-Updated", "u", 200L, null, null),
+                createJsonBatchEvent("inventory.orders", 10, "Order-10", "d", 201L, null, null))));
+    assertEquals(2, restCatalog.committedBatches.size());
+
+    List<Record> customerRows = restCatalog.readRecords(tableId("debeziumcdc_inventory_customers"));
+    assertEquals(1, customerRows.size());
+    assertEquals("Alice-Updated", customerRows.get(0).getField("first_name"));
+    assertEquals(0, restCatalog.readRecords(tableId("debeziumcdc_inventory_orders")).size());
+
+    Set<Path> filesBeforeFailure = restCatalog.listDataAndManifestFiles();
+    restCatalog.commitExceptions.add(new CommitFailedException("Upsert conflict"));
+    assertThrows(
+        CommitFailedException.class,
+        () ->
+            consumer.handle(
+                createCapturingEvents(
+                    List.of(
+                        createJsonBatchEvent(
+                            "inventory.customers",
+                            1,
+                            "Alice-ShouldRollback",
+                            "u",
+                            300L,
+                            null,
+                            null),
+                        createJsonBatchEvent(
+                            "inventory.orders", 11, "Order-11", "c", 301L, null, null)))));
+
+    assertEquals(filesBeforeFailure, restCatalog.listDataAndManifestFiles());
+    assertEquals(
+        "Alice-Updated",
+        restCatalog
+            .readRecords(tableId("debeziumcdc_inventory_customers"))
+            .get(0)
+            .getField("first_name"));
+  }
+
+  @Test
+  void testEmptyHeartbeatOpenLineageDeferralPostCommitErrorIsolationAndConnectFormat()
+      throws Exception {
+    when(debeziumConfig.isHeartbeatTopic("__debezium-heartbeat.testc")).thenReturn(true);
+    consumer.handle(createCapturingEvents(List.of()));
+    BatchEvent heartbeat = createBatchEvent("__debezium-heartbeat.testc", 1, "hb", 1L);
+    consumer.handle(createCapturingEvents(List.of(heartbeat)));
+    assertEquals(0, restCatalog.committedBatches.size());
+    verify(heartbeat, times(1)).commit();
+
+    when(icebergConfig.openlineageEnabled()).thenReturn(true);
+    try (MockedStatic<DebeziumOpenLineageEmitter> emitter =
+        mockStatic(DebeziumOpenLineageEmitter.class)) {
+      restCatalog.commitExceptions.add(new CommitFailedException("Simulated failure"));
+      assertThrows(
+          CommitFailedException.class,
+          () ->
+              consumer.handle(
+                  createCapturingEvents(
+                      List.of(
+                          createBatchEvent("inventory.customers", 1, "Alice", 100L),
+                          createBatchEvent("inventory.orders", 10, "Order-10", 101L)))));
+      emitter.verifyNoInteractions();
+
+      consumer.handle(
+          createCapturingEvents(
+              List.of(
+                  createBatchEvent("inventory.customers", 2, "Bob", 200L),
+                  createBatchEvent("inventory.orders", 11, "Order-11", 201L))));
+      emitter.verify(() -> DebeziumOpenLineageEmitter.emit(any(), any(), anyList()), times(2));
+    }
+
+    // OpenLineage emission failure inside logCommitAndEmitLineage must NOT block offset marking
+    try (MockedStatic<DebeziumOpenLineageEmitter> emitter =
+        mockStatic(DebeziumOpenLineageEmitter.class)) {
+      emitter
+          .when(() -> DebeziumOpenLineageEmitter.emit(any(), any(), anyList()))
+          .thenThrow(new RuntimeException("OpenLineage failure"));
+      BatchEvent cAfterCommitErr = createBatchEvent("inventory.customers", 3, "Carol", 300L);
+      consumer.handle(createCapturingEvents(List.of(cAfterCommitErr)));
+      verify(cAfterCommitErr, times(1)).commit();
+    }
+
+    when(debeziumConfig.keyValueChangeEventFormat()).thenReturn("connect");
+    IcebergChangeConsumer.keyValueChangeEventFormat = "connect";
+    try {
+      BatchEvent connectCustomer = createConnectBatchEvent("inventory.customers", 4, "Dave", 400L);
+      consumer.handle(createCapturingEvents(List.of(connectCustomer)));
+      verify(connectCustomer, times(1)).commit();
+    } finally {
+      IcebergChangeConsumer.keyValueChangeEventFormat = "json";
+    }
+  }
+
+  private static TableIdentifier tableId(String name) {
+    return TableIdentifier.of(NAMESPACE, name);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static CapturingEvents<BatchEvent> createCapturingEvents(List<BatchEvent> records) {
+    CapturingEvents<BatchEvent> batch = mock(CapturingEvents.class);
+    when(batch.records()).thenReturn(records);
+    return batch;
+  }
+
+  private static BatchEvent createBatchEvent(String destination, int id, String name, long lsn) {
+    return createJsonBatchEvent(destination, id, name, "c", lsn, null, null);
+  }
+
+  private static BatchEvent createJsonBatchEvent(
+      String destination,
+      int id,
+      String name,
+      String op,
+      long lsn,
+      String extraFieldName,
+      String extraFieldValue) {
+    String key =
+        """
+        {"schema":{"type":"struct","fields":[{"type":"int32","optional":false,"field":"id"}],"optional":false},"payload":{"id":%d}}
+        """
+            .formatted(id);
+    String extraSchema =
+        (extraFieldName != null)
+            ? ",{\"type\":\"string\",\"optional\":true,\"field\":\"%s\"}".formatted(extraFieldName)
+            : "";
+    String extraPayload =
+        (extraFieldName != null) ? ",\"%s\":\"%s\"".formatted(extraFieldName, extraFieldValue) : "";
+    String val =
+        """
+        {"schema":{"type":"struct","fields":[{"type":"int32","optional":false,"field":"id"},{"type":"string","optional":true,"field":"first_name"},{"type":"string","optional":true,"field":"__op"},{"type":"int64","optional":true,"field":"__source_ts_ns"},{"type":"boolean","optional":true,"field":"__deleted"}%s],"optional":false},"payload":{"id":%d,"first_name":"%s","__op":"%s","__source_ts_ns":%d,"__deleted":%s%s}}
+        """
+            .formatted(extraSchema, id, name, op, lsn, "d".equals(op), extraPayload);
+
+    BatchEvent batchEvent = mock(BatchEvent.class);
+    lenient().when(batchEvent.destination()).thenReturn(destination);
+    lenient().when(batchEvent.key()).thenReturn(key);
+    lenient().when(batchEvent.value()).thenReturn(val);
+    return batchEvent;
+  }
+
+  private static BatchEvent createConnectBatchEvent(
+      String destination, int id, String name, long lsn) {
+    org.apache.kafka.connect.data.Schema keySchema =
+        SchemaBuilder.struct()
+            .field("id", org.apache.kafka.connect.data.Schema.INT32_SCHEMA)
+            .build();
+    org.apache.kafka.connect.data.Schema valSchema =
+        SchemaBuilder.struct()
+            .field("id", org.apache.kafka.connect.data.Schema.INT32_SCHEMA)
+            .field("first_name", org.apache.kafka.connect.data.Schema.OPTIONAL_STRING_SCHEMA)
+            .field("__op", org.apache.kafka.connect.data.Schema.OPTIONAL_STRING_SCHEMA)
+            .field("__source_ts_ns", org.apache.kafka.connect.data.Schema.OPTIONAL_INT64_SCHEMA)
+            .field("__deleted", org.apache.kafka.connect.data.Schema.OPTIONAL_BOOLEAN_SCHEMA)
+            .build();
+    Struct keyStruct = new Struct(keySchema).put("id", id);
+    Struct valStruct =
+        new Struct(valSchema)
+            .put("id", id)
+            .put("first_name", name)
+            .put("__op", "c")
+            .put("__source_ts_ns", lsn)
+            .put("__deleted", false);
+    SourceRecord sourceRecord =
+        new SourceRecord(null, null, destination, null, keySchema, keyStruct, valSchema, valStruct);
+
+    BatchEvent batchEvent = mock(BatchEvent.class);
+    lenient().when(batchEvent.destination()).thenReturn(destination);
+    lenient().when(batchEvent.record()).thenReturn(sourceRecord);
+    return batchEvent;
+  }
+
+  private static void setField(Object target, String fieldName, Object value) throws Exception {
+    Class<?> clazz = target.getClass();
+    while (clazz != null) {
+      try {
+        Field field = clazz.getDeclaredField(fieldName);
+        field.setAccessible(true);
+        field.set(target, value);
+        return;
+      } catch (NoSuchFieldException e) {
+        clazz = clazz.getSuperclass();
+      }
+    }
+    throw new NoSuchFieldException(fieldName);
+  }
+
+  /** Lightweight in-memory {@link RESTCatalog} backed by local-disk {@link FileIO}. */
+  private static class TestRestCatalog extends RESTCatalog {
+    private final Path warehouseDir;
+    private final InMemoryCatalog delegate = new InMemoryCatalog();
+    final List<List<TableCommit>> committedBatches = new ArrayList<>();
+    final Queue<RuntimeException> commitExceptions = new ArrayDeque<>();
+
+    TestRestCatalog(Path warehouseDir) throws Exception {
+      this.warehouseDir = warehouseDir;
+      delegate.initialize(
+          "test-rest", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouseDir.toString()));
+      setField(delegate, "io", localFileIO());
+    }
+
+    Set<Path> listDataAndManifestFiles() throws IOException {
+      if (!Files.exists(warehouseDir)) {
+        return Set.of();
+      }
+      try (Stream<Path> paths = Files.walk(warehouseDir)) {
+        return paths
+            .filter(Files::isRegularFile)
+            .filter(
+                p -> {
+                  String name = p.getFileName().toString();
+                  return name.endsWith(".parquet")
+                      || name.endsWith(".avro")
+                      || name.endsWith(".puffin");
+                })
+            .collect(Collectors.toSet());
+      }
+    }
+
+    List<Record> readRecords(TableIdentifier tableId) throws IOException {
+      try (CloseableIterable<Record> iterable = IcebergGenerics.read(loadTable(tableId)).build()) {
+        return Lists.newArrayList(iterable);
+      }
+    }
+
+    @Override
+    public void createNamespace(Namespace namespace, Map<String, String> meta) {
+      delegate.createNamespace(namespace, meta);
+    }
+
+    @Override
+    public boolean namespaceExists(Namespace namespace) {
+      return delegate.namespaceExists(namespace);
+    }
+
+    @Override
+    public Table loadTable(TableIdentifier identifier) {
+      return delegate.loadTable(identifier);
+    }
+
+    @Override
+    public TableBuilder buildTable(TableIdentifier identifier, Schema schema) {
+      return delegate.buildTable(identifier, schema);
+    }
+
+    @Override
+    public void invalidateTable(TableIdentifier identifier) {
+      delegate.invalidateTable(identifier);
+    }
+
+    @Override
+    public void commitTransaction(List<TableCommit> commits) {
+      RuntimeException failure = commitExceptions.poll();
+      if (failure != null) {
+        throw failure;
+      }
+
+      List<BaseTable> tables = new ArrayList<>(commits.size());
+      List<TableMetadata> current = new ArrayList<>(commits.size());
+      List<TableMetadata> updated = new ArrayList<>(commits.size());
+      for (TableCommit tc : commits) {
+        BaseTable baseTable = (BaseTable) delegate.loadTable(tc.identifier());
+        TableMetadata meta = baseTable.operations().current();
+        tc.requirements().forEach(r -> r.validate(meta));
+        TableMetadata.Builder builder = TableMetadata.buildFrom(meta);
+        tc.updates().forEach(u -> u.applyTo(builder));
+        tables.add(baseTable);
+        current.add(meta);
+        updated.add(builder.build());
+      }
+      for (int i = 0; i < commits.size(); i++) {
+        tables.get(i).operations().commit(current.get(i), updated.get(i));
+      }
+      committedBatches.add(List.copyOf(commits));
+    }
+
+    private static FileIO localFileIO() {
+      return new FileIO() {
+        private String strip(String path) {
+          return path.startsWith("file:") ? Path.of(URI.create(path)).toString() : path;
+        }
+
+        @Override
+        public InputFile newInputFile(String path) {
+          return org.apache.iceberg.Files.localInput(strip(path));
+        }
+
+        @Override
+        public OutputFile newOutputFile(String path) {
+          return org.apache.iceberg.Files.localOutput(strip(path));
+        }
+
+        @Override
+        public void deleteFile(String path) {
+          try {
+            Files.deleteIfExists(Path.of(strip(path)));
+          } catch (IOException e) {
+            throw new UncheckedIOException(e);
+          }
+        }
+      };
+    }
+  }
+}

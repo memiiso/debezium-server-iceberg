@@ -28,6 +28,7 @@ import io.debezium.server.iceberg.converter.EventConverter;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.mapper.DefaultIcebergTableMapper;
 import io.debezium.server.iceberg.tableoperator.IcebergTableOperator;
+import io.debezium.server.iceberg.transaction.BatchTransaction;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Optional;
@@ -131,7 +132,8 @@ class IcebergChangeConsumerGroupByTableTest {
     verify(tableMapper, times(1)).mapDestination("inventory.orders_shard2");
 
     ArgumentCaptor<List<EventConverter>> eventsCaptor = ArgumentCaptor.forClass(List.class);
-    verify(tableOperator, times(1)).addToTable(eq(mockTable), eventsCaptor.capture());
+    verify(tableOperator, times(1))
+        .addToTable(eq(mockTable), eventsCaptor.capture(), any(BatchTransaction.class));
     List<EventConverter> captured = eventsCaptor.getValue();
     assertEquals(4, captured.size());
     assertEquals(
@@ -157,7 +159,8 @@ class IcebergChangeConsumerGroupByTableTest {
     consumer.handle(createCapturingEvents(List.of(heartbeat)));
 
     verify(tableMapper, never()).mapDestination(anyString());
-    verify(tableOperator, never()).addToTable(any(Table.class), anyList());
+    verify(tableOperator, never())
+        .addToTable(any(Table.class), anyList(), any(BatchTransaction.class));
     verify(heartbeat, times(1)).commit();
   }
 
@@ -179,7 +182,8 @@ class IcebergChangeConsumerGroupByTableTest {
     verify(tableMapper, times(1)).mapDestination("inventory.orders_shard1");
 
     ArgumentCaptor<List<EventConverter>> eventsCaptor = ArgumentCaptor.forClass(List.class);
-    verify(tableOperator, times(1)).addToTable(eq(mockTable), eventsCaptor.capture());
+    verify(tableOperator, times(1))
+        .addToTable(eq(mockTable), eventsCaptor.capture(), any(BatchTransaction.class));
     assertEquals(1, eventsCaptor.getValue().size());
     assertEquals("inventory.orders_shard1", eventsCaptor.getValue().get(0).destination());
     verify(heartbeat, times(1)).commit();
@@ -199,7 +203,8 @@ class IcebergChangeConsumerGroupByTableTest {
     BatchEvent heartbeat = createBatchEvent("__debezium-heartbeat.testc", 1);
     consumer.handle(createCapturingEvents(List.of(heartbeat)));
 
-    verify(tableOperator, times(1)).addToTable(eq(mockTable), anyList());
+    verify(tableOperator, times(1))
+        .addToTable(eq(mockTable), anyList(), any(BatchTransaction.class));
     verify(heartbeat, times(1)).commit();
   }
 
