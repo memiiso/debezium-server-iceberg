@@ -138,9 +138,14 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
     Instant start = Instant.now();
 
-    // group events by destination (per iceberg table)
-    Map<String, List<EventConverter>> result =
+    // Filter skipped heartbeat events and group events by mapped TableIdentifier (per iceberg
+    // table)
+    Map<TableIdentifier, List<EventConverter>> result =
         events.records().stream()
+            .filter(
+                (BatchEvent e) ->
+                    !(config.debezium().isHeartbeatTopic(e.destination())
+                        && config.debezium().topicHeartbeatSkipConsuming()))
             .map(
                 (BatchEvent e) -> {
                   return switch (keyValueChangeEventFormat) {
@@ -153,13 +158,15 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                 })
             .collect(
                 Collectors.groupingBy(
-                    EventConverter::destination, LinkedHashMap::new, Collectors.toList()));
+                    e -> mapDestination(e.destination()), LinkedHashMap::new, Collectors.toList()));
 
     // consume list of events for each destination table
-    if (numConcurrentUploads > 1) {
-      this.processTablesInParallel(result);
-    } else {
-      this.processTablesSequentially(result);
+    if (!result.isEmpty()) {
+      if (numConcurrentUploads > 1) {
+        this.processTablesInParallel(result);
+      } else {
+        this.processTablesSequentially(result);
+      }
     }
 
     for (BatchEvent record : events.records()) {
@@ -176,20 +183,13 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   /**
    * Processes events for each destination table sequentially in a single thread.
    *
-   * @param eventsByDestination A map where keys are destination table names and values are lists of
+   * @param eventsByTable A map where keys are destination table identifiers and values are lists of
    *     events for that table.
    */
-  private void processTablesSequentially(Map<String, List<EventConverter>> eventsByDestination) {
-    for (Map.Entry<String, List<EventConverter>> tableEvents : eventsByDestination.entrySet()) {
-
-      if (config.debezium().isHeartbeatTopic(tableEvents.getKey())
-          && config.debezium().topicHeartbeatSkipConsuming()) {
-        continue;
-      }
-
+  private void processTablesSequentially(Map<TableIdentifier, List<EventConverter>> eventsByTable) {
+    for (Map.Entry<TableIdentifier, List<EventConverter>> tableEvents : eventsByTable.entrySet()) {
       Table icebergTable =
-          this.loadIcebergTable(
-              mapDestination(tableEvents.getKey()), tableEvents.getValue().get(0));
+          this.loadIcebergTable(tableEvents.getKey(), tableEvents.getValue().get(0));
       icebergTableOperator.addToTable(icebergTable, tableEvents.getValue());
     }
   }
@@ -199,19 +199,13 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   /**
    * Processes events for each destination table in parallel using a virtual thread pool.
    *
-   * @param eventsByDestination A map where keys are destination table names and values are lists of
+   * @param eventsByTable A map where keys are destination table identifiers and values are lists of
    *     events for that table.
    */
-  private void processTablesInParallel(Map<String, List<EventConverter>> eventsByDestination)
+  private void processTablesInParallel(Map<TableIdentifier, List<EventConverter>> eventsByTable)
       throws InterruptedException {
     List<Callable<Void>> tasks = new ArrayList<>();
-    for (Map.Entry<String, List<EventConverter>> tableEvents : eventsByDestination.entrySet()) {
-
-      if (config.debezium().isHeartbeatTopic(tableEvents.getKey())
-          && config.debezium().topicHeartbeatSkipConsuming()) {
-        continue;
-      }
-
+    for (Map.Entry<TableIdentifier, List<EventConverter>> tableEvents : eventsByTable.entrySet()) {
       tasks.add(
           () -> {
             boolean acquired = false;
@@ -228,8 +222,7 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                   tableEvents.getKey());
 
               Table icebergTable =
-                  this.loadIcebergTable(
-                      mapDestination(tableEvents.getKey()), tableEvents.getValue().get(0));
+                  this.loadIcebergTable(tableEvents.getKey(), tableEvents.getValue().get(0));
               icebergTableOperator.addToTable(icebergTable, tableEvents.getValue());
               return null; // Callable must return a value
             } catch (InterruptedException e) {
