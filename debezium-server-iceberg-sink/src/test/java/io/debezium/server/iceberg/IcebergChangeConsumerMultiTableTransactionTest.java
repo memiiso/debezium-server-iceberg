@@ -30,6 +30,8 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.Lists;
 import io.debezium.DebeziumException;
 import io.debezium.openlineage.DebeziumOpenLineageEmitter;
@@ -38,11 +40,14 @@ import io.debezium.runtime.CapturingEvents;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.deduplication.RetainLastBatchDeduplicator;
 import io.debezium.server.iceberg.mapper.DefaultIcebergTableMapper;
+import io.debezium.server.iceberg.offset.IcebergOffsetBackingStore;
+import io.debezium.server.iceberg.offset.IcebergOffsetBackingStoreIT.TestWorkerConfig;
 import io.debezium.server.iceberg.tableoperator.IcebergTableOperator;
 import io.debezium.server.iceberg.tableoperator.IcebergTableWriterFactory;
 import io.debezium.server.iceberg.transaction.BatchTransaction;
 import io.debezium.server.iceberg.transaction.MultiTableTransaction;
 import io.debezium.server.iceberg.transaction.SingleTableTransaction;
+import io.debezium.storage.kafka.offset.KafkaOffsetStoreConverter;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
@@ -59,6 +64,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -71,10 +77,13 @@ import java.util.stream.Stream;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SnapshotChanges;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableCommit;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -82,6 +91,7 @@ import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.BaseTaskWriter;
 import org.apache.iceberg.io.CloseableIterable;
@@ -95,6 +105,8 @@ import org.apache.iceberg.types.Types;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
+import org.apache.kafka.connect.storage.OffsetStorageWriter;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -118,6 +130,10 @@ class IcebergChangeConsumerMultiTableTransactionTest {
   private DebeziumConfig debeziumConfig;
   private IcebergTableOperator tableOperator;
   private IcebergChangeConsumer consumer;
+  private IcebergOffsetBackingStore offsetStore;
+
+  private static final String ENGINE_NAME = "test-engine";
+  private static final String OFFSET_KEY = "[\"test-engine\",{\"server\":\"testc\"}]";
 
   @BeforeEach
   void setUp() throws Exception {
@@ -177,6 +193,13 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     setField(consumer, "numConcurrentUploads", 1);
     setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
     IcebergChangeConsumer.keyValueChangeEventFormat = "json";
+  }
+
+  @AfterEach
+  void stopOffsetStore() {
+    if (offsetStore != null) {
+      offsetStore.stop();
+    }
   }
 
   @Test
@@ -623,6 +646,66 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     assertEquals(filesBefore, restCatalog.listDataAndManifestFiles());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testRebaseReplacesDataFilesOnlyWhenTableUnchanged(boolean changedConcurrently)
+      throws Exception {
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+
+    // a data file to replace Alice's one with, written but not committed
+    Transaction scratch = restCatalog.loadTable(customersId).newTransaction();
+    tableOperator.addToTable(
+        scratch.table(),
+        List.of(
+            new JsonEventConverter(
+                createBatchEvent("inventory.customers", 2, "Bob", 200L), globalConfig)),
+        SingleTableTransaction.INSTANCE);
+    DataFile replacement =
+        SnapshotChanges.builderFor(scratch.table())
+            .snapshot(scratch.table().currentSnapshot())
+            .build()
+            .addedDataFiles()
+            .iterator()
+            .next();
+
+    if (changedConcurrently) {
+      onFirstCommitAttempt(
+          () ->
+              tableOperator.addToTable(
+                  restCatalog.loadTable(customersId),
+                  List.of(
+                      new JsonEventConverter(
+                          createBatchEvent("inventory.customers", 3, "Carol", 300L), globalConfig)),
+                  SingleTableTransaction.INSTANCE));
+    } else {
+      restCatalog.commitExceptions.add(new CommitFailedException("transient 409"));
+    }
+
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      tx.enlist(customersId, restCatalog.loadTable(customersId))
+          .newOverwrite()
+          .overwriteByRowFilter(Expressions.alwaysTrue())
+          .addFile(replacement)
+          .commit();
+      if (changedConcurrently) {
+        DebeziumException ex = assertThrows(DebeziumException.class, tx::commit);
+        assertTrue(ex.getMessage().contains("changed concurrently"), ex.getMessage());
+      } else {
+        tx.commit();
+      }
+    }
+
+    // a concurrent change is kept, not overwritten by the retry
+    assertEquals(
+        changedConcurrently ? List.of("Alice", "Carol") : List.of("Bob"),
+        restCatalog.readRecords(customersId).stream()
+            .map(r -> (String) r.getField("first_name"))
+            .sorted()
+            .toList());
+  }
+
   @Test
   void testCommitStateUnknownReconciliationAndFilePreservation() throws Exception {
     when(icebergConfig.openlineageEnabled()).thenReturn(true);
@@ -773,6 +856,278 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {1, 4})
+  void testAtomicOffsetCommitCommitsOffsetsWithData(int concurrentUploads) throws Exception {
+    setField(consumer, "numConcurrentUploads", concurrentUploads);
+    setField(consumer, "concurrencyLimiter", new Semaphore(concurrentUploads));
+    TableIdentifier offsetTableId = startAtomicOffsetStore(true);
+    BatchEvent customer = createOffsetBatchEvent("inventory.customers", 1, 101L);
+    BatchEvent order = createOffsetBatchEvent("inventory.orders", 10, 102L);
+
+    consumer.handle(createCapturingEvents(List.of(customer, order)));
+
+    assertEquals(1, restCatalog.committedBatches.size());
+    assertTrue(
+        restCatalog.committedBatches.get(0).stream()
+            .anyMatch(c -> c.identifier().equals(offsetTableId)));
+    assertEquals(3, restCatalog.committedBatches.get(0).size());
+    assertEquals("{\"lsn\":102}", readOffset(offsetTableId));
+    verify(customer).commit();
+    verify(order).commit();
+
+    // the engine flushes the same offsets once the batch is processed, nothing to save
+    long snapshotId = snapshotId(offsetTableId);
+    engineFlush(102L);
+    assertEquals(snapshotId, snapshotId(offsetTableId));
+
+    // a heartbeat only batch has no data to commit with, the engine saves its offsets
+    when(debeziumConfig.isHeartbeatTopic("__debezium-heartbeat.testc")).thenReturn(true);
+    consumer.handle(
+        createCapturingEvents(
+            List.of(createOffsetBatchEvent("__debezium-heartbeat.testc", 1, 103L))));
+    engineFlush(103L);
+    assertEquals(1, restCatalog.committedBatches.size());
+    assertEquals("{\"lsn\":103}", readOffset(offsetTableId));
+  }
+
+  @Test
+  void testAtomicOffsetCommitFailureKeepsDataAndOffsetsUnchanged() throws Exception {
+    TableIdentifier offsetTableId = startAtomicOffsetStore(true);
+    consumer.handle(
+        createCapturingEvents(List.of(createOffsetBatchEvent("inventory.customers", 1, 101L))));
+    Set<Path> filesBefore = restCatalog.listDataAndManifestFiles();
+
+    restCatalog.enqueueCommitFailures(
+        TableProperties.COMMIT_NUM_RETRIES_DEFAULT + 1,
+        () -> new CommitFailedException("persistent conflict"));
+    BatchEvent failed = createOffsetBatchEvent("inventory.customers", 2, 102L);
+    assertThrows(
+        CommitFailedException.class, () -> consumer.handle(createCapturingEvents(List.of(failed))));
+
+    verify(failed, never()).commit();
+    assertEquals("{\"lsn\":101}", readOffset(offsetTableId));
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_customers")).size());
+    // including the offset data file
+    assertEquals(filesBefore, restCatalog.listDataAndManifestFiles());
+  }
+
+  @Test
+  void testUnknownCommitOutcomeDoesNotLetEngineSaveOlderOffsets() throws Exception {
+    TableIdentifier offsetTableId = startAtomicOffsetStore(true);
+    consumer.handle(
+        createCapturingEvents(List.of(createOffsetBatchEvent("inventory.customers", 1, 101L))));
+
+    // applied by the catalog, but the response is lost and the catalog cannot be reached to check
+    restCatalog.commitThenThrowUnknown = true;
+    restCatalog.onCommitAttempt =
+        () -> restCatalog.loadFailure = new RuntimeException("catalog unreachable");
+    BatchEvent unknown = createOffsetBatchEvent("inventory.customers", 2, 103L);
+    assertThrows(
+        CommitStateUnknownException.class,
+        () -> consumer.handle(createCapturingEvents(List.of(unknown))));
+    restCatalog.loadFailure = null;
+    assertEquals("{\"lsn\":103}", readOffset(offsetTableId));
+
+    // when stopping, the engine flushes the offsets it still holds, e.g. of a heartbeat it
+    // processed before the failed batch: saving them would replay the batch
+    assertThrows(ExecutionException.class, () -> engineFlush(102L));
+    assertEquals("{\"lsn\":103}", readOffset(offsetTableId));
+  }
+
+  @Test
+  void testAtomicOffsetCommitRetriesConflictWithOffsets() throws Exception {
+    TableIdentifier offsetTableId = startAtomicOffsetStore(true);
+    consumer.handle(
+        createCapturingEvents(List.of(createOffsetBatchEvent("inventory.customers", 1, 101L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+
+    // a concurrent writer changes the data table while the batch is being committed
+    onFirstCommitAttempt(
+        () ->
+            tableOperator.addToTable(
+                restCatalog.loadTable(customersId),
+                List.of(
+                    new JsonEventConverter(
+                        createBatchEvent("inventory.customers", 3, "Concurrent", 200L),
+                        globalConfig)),
+                SingleTableTransaction.INSTANCE));
+    BatchEvent retried = createOffsetBatchEvent("inventory.customers", 2, 102L);
+    consumer.handle(createCapturingEvents(List.of(retried)));
+
+    verify(retried).commit();
+    assertEquals(2, restCatalog.committedBatches.size());
+    assertEquals(3, restCatalog.readRecords(customersId).size());
+    assertEquals("{\"lsn\":102}", readOffset(offsetTableId));
+    // the engine flush of the committed offsets is still a no-op
+    long snapshotId = snapshotId(offsetTableId);
+    engineFlush(102L);
+    assertEquals(snapshotId, snapshotId(offsetTableId));
+  }
+
+  @Test
+  void testAtomicOffsetCommitFailsWhenOffsetTableChangedConcurrently() throws Exception {
+    TableIdentifier offsetTableId = startAtomicOffsetStore(true);
+    consumer.handle(
+        createCapturingEvents(List.of(createOffsetBatchEvent("inventory.customers", 1, 101L))));
+    Set<Path> filesBefore = restCatalog.listParquetFiles();
+
+    // e.g. another server using the same offset table, its offsets must not be overwritten
+    onFirstCommitAttempt(
+        () ->
+            restCatalog
+                .loadTable(offsetTableId)
+                .newDelete()
+                .deleteFromRowFilter(Expressions.alwaysTrue())
+                .commit());
+    BatchEvent failed = createOffsetBatchEvent("inventory.customers", 2, 102L);
+    DebeziumException ex =
+        assertThrows(
+            DebeziumException.class, () -> consumer.handle(createCapturingEvents(List.of(failed))));
+
+    assertTrue(ex.getMessage().contains("changed concurrently"), ex.getMessage());
+    verify(failed, never()).commit();
+    assertEquals(0, restCatalog.readRecords(offsetTableId).size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_customers")).size());
+    assertEquals(filesBefore, restCatalog.listParquetFiles());
+  }
+
+  @Test
+  void testEngineCannotSaveOffsetsBeforeTheBatchIsMarkedProcessed() throws Exception {
+    TableIdentifier offsetTableId = startAtomicOffsetStore(true);
+    BatchEvent event = createOffsetBatchEvent("inventory.customers", 1, 102L);
+    // e.g. the engine stops between the commit and the marking of the records
+    doThrow(new DebeziumException("interrupted")).when(event).commit();
+    assertThrows(
+        DebeziumException.class, () -> consumer.handle(createCapturingEvents(List.of(event))));
+
+    assertThrows(ExecutionException.class, () -> engineFlush(101L));
+    assertEquals("{\"lsn\":102}", readOffset(offsetTableId));
+  }
+
+  @Test
+  void testAtomicOffsetCommitRequiresOffsetTableInSinkCatalog() throws Exception {
+    startAtomicOffsetStore(false);
+    BatchEvent event = createOffsetBatchEvent("inventory.customers", 1, 101L);
+
+    DebeziumException ex =
+        assertThrows(
+            DebeziumException.class, () -> consumer.handle(createCapturingEvents(List.of(event))));
+
+    assertTrue(ex.getMessage().contains("not in the sink catalog"), ex.getMessage());
+    assertEquals(0, restCatalog.committedBatches.size());
+    verify(event, never()).commit();
+  }
+
+  @Test
+  void testAtomicOffsetCommitStartupRequirements() {
+    when(icebergConfig.multiTableTransaction()).thenReturn(false);
+    when(icebergConfig.atomicOffsetCommit()).thenReturn(true);
+    when(debeziumConfig.offsetStorage()).thenReturn(IcebergOffsetBackingStore.class.getName());
+    when(debeziumConfig.tasksMax()).thenReturn(1);
+    consumer.validateMultiTableTransaction();
+    assertTrue(consumer.openTransaction() instanceof MultiTableTransaction);
+
+    when(debeziumConfig.tasksMax()).thenReturn(2);
+    DebeziumException tasks =
+        assertThrows(DebeziumException.class, consumer::validateMultiTableTransaction);
+    assertTrue(tasks.getMessage().contains("tasks.max"), tasks.getMessage());
+
+    when(debeziumConfig.offsetStorage())
+        .thenReturn("org.apache.kafka.connect.storage.FileOffsetBackingStore");
+    DebeziumException storage =
+        assertThrows(DebeziumException.class, consumer::validateMultiTableTransaction);
+    assertTrue(storage.getMessage().contains("offset.storage"), storage.getMessage());
+  }
+
+  /**
+   * Enables atomic offset commit with a started offset store.
+   *
+   * @param inSinkCatalog whether the store uses the catalog of the sink
+   * @return the offset table
+   */
+  private TableIdentifier startAtomicOffsetStore(boolean inSinkCatalog) throws Exception {
+    when(icebergConfig.atomicOffsetCommit()).thenReturn(true);
+    TableIdentifier offsetTableId = tableId("offsets");
+    restCatalog
+        .buildTable(
+            offsetTableId,
+            new Schema(
+                Types.NestedField.required(1, "id", Types.StringType.get()),
+                Types.NestedField.optional(2, "offset_data", Types.StringType.get()),
+                Types.NestedField.optional(3, "record_insert_ts", Types.TimestampType.withZone())))
+        .create();
+
+    offsetStore = new IcebergOffsetBackingStore();
+    offsetStore.configure(
+        new TestWorkerConfig(
+            Map.of(
+                "name",
+                ENGINE_NAME,
+                "offset.storage.iceberg.catalog-impl",
+                InMemoryCatalog.class.getName(),
+                "offset.storage.iceberg.warehouse",
+                tempDir.resolve("offset-warehouse").toString(),
+                "offset.storage.iceberg.table-namespace",
+                NAMESPACE,
+                "offset.storage.iceberg.table-name",
+                "offsets")));
+    if (inSinkCatalog) {
+      setField(offsetStore, "icebergCatalog", restCatalog);
+    }
+    offsetStore.start();
+    return offsetTableId;
+  }
+
+  /** Flushes an offset the way the Debezium engine does. */
+  private void engineFlush(long lsn) throws Exception {
+    OffsetStorageWriter writer =
+        new OffsetStorageWriter(
+            offsetStore,
+            ENGINE_NAME,
+            KafkaOffsetStoreConverter.jsonConverter(true),
+            KafkaOffsetStoreConverter.jsonConverter(false));
+    writer.offset(Map.of("server", "testc"), Map.of("lsn", lsn));
+    assertTrue(writer.beginFlush());
+    writer.doFlush((error, result) -> {}).get();
+  }
+
+  private String readOffset(TableIdentifier offsetTableId) throws IOException {
+    List<Record> rows = restCatalog.readRecords(offsetTableId);
+    assertEquals(1, rows.size());
+    try {
+      return new ObjectMapper()
+          .readTree((String) rows.get(0).getField("offset_data"))
+          .get(OFFSET_KEY)
+          .asText();
+    } catch (JsonProcessingException e) {
+      throw new UncheckedIOException(e);
+    }
+  }
+
+  private long snapshotId(TableIdentifier tableId) {
+    return restCatalog.loadTable(tableId).currentSnapshot().snapshotId();
+  }
+
+  private static BatchEvent createOffsetBatchEvent(String destination, int id, long lsn) {
+    BatchEvent event = createBatchEvent(destination, id, "name-" + id, lsn);
+    lenient()
+        .when(event.record())
+        .thenReturn(
+            new SourceRecord(
+                Map.of("server", "testc"), Map.of("lsn", lsn), destination, null, null));
+    return event;
+  }
+
+  /** Runs {@code concurrentChange} just before the first attempt of the next commit. */
+  private void onFirstCommitAttempt(Runnable concurrentChange) {
+    restCatalog.onCommitAttempt =
+        () -> {
+          restCatalog.onCommitAttempt = null;
+          concurrentChange.run();
+        };
+  }
+
   private static TableIdentifier tableId(String name) {
     return TableIdentifier.of(NAMESPACE, name);
   }
@@ -874,6 +1229,7 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     final Queue<RuntimeException> commitExceptions = new ArrayDeque<>();
     boolean commitThenThrowUnknown = false;
     Runnable onCommitAttempt = null;
+    RuntimeException loadFailure = null;
 
     TestRestCatalog(Path warehouseDir) throws Exception {
       this.warehouseDir = warehouseDir;
@@ -955,6 +1311,9 @@ class IcebergChangeConsumerMultiTableTransactionTest {
 
     @Override
     public Table loadTable(TableIdentifier identifier) {
+      if (loadFailure != null) {
+        throw loadFailure;
+      }
       return delegate.loadTable(identifier);
     }
 
