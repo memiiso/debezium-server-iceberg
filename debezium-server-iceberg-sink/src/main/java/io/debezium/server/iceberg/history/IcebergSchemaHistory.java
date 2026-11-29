@@ -165,7 +165,7 @@ public final class IcebergSchemaHistory extends AbstractSchemaHistory {
               writer.close();
               WriteResult files = writer.complete();
 
-              AppendFiles append = historyTable.newAppend();
+              AppendFiles append = IcebergUtil.useCommitPool(historyTable.newAppend());
               Arrays.stream(files.dataFiles()).forEach(append::appendFile);
               append.commit();
               LOG.trace("Successfully saved history data to Iceberg table");

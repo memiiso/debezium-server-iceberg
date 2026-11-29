@@ -221,7 +221,7 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
         writer.close();
         WriteResult files = writer.complete();
 
-        OverwriteFiles overwrite = offsetTable.newOverwrite();
+        OverwriteFiles overwrite = IcebergUtil.useCommitPool(offsetTable.newOverwrite());
         overwrite.overwriteByRowFilter(Expressions.alwaysTrue());
         Arrays.stream(files.dataFiles()).forEach(overwrite::addFile);
         overwrite.commit();
