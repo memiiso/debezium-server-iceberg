@@ -10,6 +10,7 @@ package io.debezium.server.iceberg.transaction;
 
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.slf4j.LoggerFactory;
 
 /** Abstraction for a batch-level commit scope across one or more Iceberg tables. */
 public interface BatchTransaction extends AutoCloseable {
@@ -46,4 +47,13 @@ public interface BatchTransaction extends AutoCloseable {
   /** Releases resources and cleans up uncommitted staged files when not committed. */
   @Override
   default void close() {}
+
+  /** Executes a post-commit action, logging and ignoring any non-critical failure. */
+  default void runCommitAction(Runnable action) {
+    try {
+      action.run();
+    } catch (Exception e) {
+      LoggerFactory.getLogger(getClass()).warn("Post-commit action failed (non-critical)", e);
+    }
+  }
 }

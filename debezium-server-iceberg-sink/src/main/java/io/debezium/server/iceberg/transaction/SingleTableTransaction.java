@@ -11,8 +11,6 @@ package io.debezium.server.iceberg.transaction;
 import java.util.Objects;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
  * Default {@link BatchTransaction} implementation used when multi-table transactions are disabled.
@@ -20,7 +18,6 @@ import org.slf4j.LoggerFactory;
  */
 public final class SingleTableTransaction implements BatchTransaction {
 
-  private static final Logger LOGGER = LoggerFactory.getLogger(SingleTableTransaction.class);
   public static final SingleTableTransaction INSTANCE = new SingleTableTransaction();
 
   private SingleTableTransaction() {}
@@ -40,13 +37,5 @@ public final class SingleTableTransaction implements BatchTransaction {
   @Override
   public void commit() {
     // Each table commits independently during batch processing.
-  }
-
-  static void runCommitAction(Runnable action) {
-    try {
-      action.run();
-    } catch (Exception e) {
-      LOGGER.warn("Post-commit action failed (non-critical)", e);
-    }
   }
 }

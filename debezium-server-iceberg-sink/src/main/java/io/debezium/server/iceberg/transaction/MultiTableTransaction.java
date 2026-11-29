@@ -68,7 +68,7 @@ public class MultiTableTransaction implements BatchTransaction {
   }
 
   private final RESTCatalog restCatalog;
-  private final Map<TableIdentifier, Transaction> transactions = new ConcurrentHashMap<>();
+  private final Map<TableIdentifier, BaseTransaction> transactions = new ConcurrentHashMap<>();
   private final List<Runnable> onCommitActions = new CopyOnWriteArrayList<>();
   private final Set<BaseTransaction> uncommittedAttempts =
       Collections.newSetFromMap(new IdentityHashMap<>());
@@ -87,7 +87,7 @@ public class MultiTableTransaction implements BatchTransaction {
       throw new IllegalStateException(
           "Cannot enlist table after transaction has been committed or closed: " + tableId);
     }
-    return transactions.computeIfAbsent(tableId, id -> icebergTable.newTransaction()).table();
+    return transactions.computeIfAbsent(tableId, id -> newBaseTransaction(icebergTable)).table();
   }
 
   @Override
@@ -119,7 +119,7 @@ public class MultiTableTransaction implements BatchTransaction {
         .sorted(Comparator.comparing(e -> e.getKey().toString()))
         .forEach(
             entry -> {
-              BaseTransaction baseTx = asBaseTransaction(entry.getValue());
+              BaseTransaction baseTx = entry.getValue();
               uncommittedAttempts.add(baseTx);
               if (hasChanges(baseTx)) {
                 staged.put(entry.getKey(), baseTx);
@@ -136,7 +136,7 @@ public class MultiTableTransaction implements BatchTransaction {
       // underlying data and delete Parquet files.
       deleteTransactionFiles(uncommittedAttempts, false);
     }
-    onCommitActions.forEach(SingleTableTransaction::runCommitAction);
+    onCommitActions.forEach(this::runCommitAction);
   }
 
   @Override
@@ -159,11 +159,7 @@ public class MultiTableTransaction implements BatchTransaction {
       return;
     }
 
-    for (Transaction tx : transactions.values()) {
-      if (tx instanceof BaseTransaction baseTx) {
-        uncommittedAttempts.add(baseTx);
-      }
-    }
+    uncommittedAttempts.addAll(transactions.values());
     deleteTransactionFiles(uncommittedAttempts, true);
   }
 
@@ -229,7 +225,7 @@ public class MultiTableTransaction implements BatchTransaction {
    */
   private BaseTransaction rebase(TableIdentifier tableId, BaseTransaction stagedTx) {
     restCatalog.invalidateTable(tableId);
-    BaseTransaction rebased = asBaseTransaction(restCatalog.loadTable(tableId).newTransaction());
+    BaseTransaction rebased = newBaseTransaction(restCatalog.loadTable(tableId));
     // Register before replaying updates so partial-rebase failures still clean up any written
     // manifests in close().
     uncommittedAttempts.add(rebased);
@@ -376,12 +372,14 @@ public class MultiTableTransaction implements BatchTransaction {
     }
   }
 
-  private static BaseTransaction asBaseTransaction(Transaction tx) {
+  private static BaseTransaction newBaseTransaction(Table table) {
+    Transaction tx = table.newTransaction();
     if (tx instanceof BaseTransaction baseTx) {
       return baseTx;
     }
     throw new DebeziumException(
-        "Unsupported Iceberg transaction type for multi-table commit: " + tx.getClass().getName());
+        "Unsupported Iceberg transaction type for multi-table commit: "
+            + (tx == null ? "null" : tx.getClass().getName()));
   }
 
   private static boolean hasChanges(BaseTransaction baseTx) {
