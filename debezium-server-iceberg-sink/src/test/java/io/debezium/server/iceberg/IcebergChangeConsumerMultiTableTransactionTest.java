@@ -10,6 +10,7 @@ package io.debezium.server.iceberg;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -57,6 +58,8 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.iceberg.AppendFiles;
@@ -65,6 +68,7 @@ import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableCommit;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -320,7 +324,7 @@ class IcebergChangeConsumerMultiTableTransactionTest {
   }
 
   @Test
-  void testTwoPhaseRequirementAtomicityAndLifecycleGuards() throws Exception {
+  void testRealConcurrentConflictRebasesReusingFilesAndLifecycleGuards() throws Exception {
     consumer.handle(
         createCapturingEvents(
             List.of(
@@ -328,10 +332,12 @@ class IcebergChangeConsumerMultiTableTransactionTest {
                 createBatchEvent("inventory.orders", 10, "Order-10", 101L))));
     TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
     TableIdentifier ordersId = tableId("debeziumcdc_inventory_orders");
-    long customersSnapshotBefore =
-        restCatalog.loadTable(customersId).currentSnapshot().snapshotId();
-    Set<Path> filesBeforeConflict;
 
+    // Stage updates across both tables, then advance 'orders' concurrently before commit().
+    // Attempt 1 hits a real Iceberg requirement validation CommitFailedException; attempt 2
+    // rebases the staged Parquet files onto refreshed metadata and commits both tables atomically.
+    AtomicBoolean onCommitRan = new AtomicBoolean(false);
+    Set<Path> parquetFilesBeforeCommit;
     try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
       assertTrue(tx.isStaged());
       Table txCustomers = tx.enlist(customersId, restCatalog.loadTable(customersId));
@@ -343,7 +349,6 @@ class IcebergChangeConsumerMultiTableTransactionTest {
               new JsonEventConverter(
                   createBatchEvent("inventory.orders", 11, "ConcurrentOrder", 201L), globalConfig)),
           SingleTableTransaction.INSTANCE);
-      filesBeforeConflict = restCatalog.listDataAndManifestFiles();
 
       tableOperator.addToTable(
           txCustomers,
@@ -355,17 +360,27 @@ class IcebergChangeConsumerMultiTableTransactionTest {
           txOrders,
           List.of(
               new JsonEventConverter(
-                  createBatchEvent("inventory.orders", 12, "StaleOrder", 202L), globalConfig)),
+                  createBatchEvent("inventory.orders", 12, "RebasedOrder", 202L), globalConfig)),
           tx);
+      tx.onCommit(() -> onCommitRan.set(true));
 
-      assertThrows(CommitFailedException.class, tx::commit);
+      parquetFilesBeforeCommit = restCatalog.listParquetFiles();
+      tx.commit();
     }
 
-    assertEquals(
-        customersSnapshotBefore, restCatalog.loadTable(customersId).currentSnapshot().snapshotId());
-    assertEquals(1, restCatalog.readRecords(customersId).size());
-    assertEquals(filesBeforeConflict, restCatalog.listDataAndManifestFiles());
+    assertTrue(onCommitRan.get());
+    assertEquals(parquetFilesBeforeCommit, restCatalog.listParquetFiles());
+    assertEquals(2, restCatalog.readRecords(customersId).size());
+    assertEquals(3, restCatalog.readRecords(ordersId).size());
 
+    // Verify rejected attempt-1 manifests were deleted (only live snapshot manifests remain)
+    Set<Path> liveAvroFiles =
+        Stream.of(customersId, ordersId)
+            .flatMap(id -> restCatalog.liveManifestAndListPaths(id).stream())
+            .collect(Collectors.toSet());
+    assertEquals(liveAvroFiles, restCatalog.listAvroFiles());
+
+    // Lifecycle guards on MultiTableTransaction and SingleTableTransaction
     try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
       tx.commit();
       assertThrows(
@@ -394,24 +409,187 @@ class IcebergChangeConsumerMultiTableTransactionTest {
   }
 
   @Test
-  void testCommitStateUnknownPreservesStagedFiles() throws Exception {
+  void testConflictRetryReusesStagedFilesExhaustsAndHandlesInterrupt() throws Exception {
+    consumer.handle(
+        createCapturingEvents(
+            List.of(
+                createBatchEvent("inventory.customers", 1, "Alice", 100L),
+                createBatchEvent("inventory.orders", 10, "Order-10", 101L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+    TableIdentifier ordersId = tableId("debeziumcdc_inventory_orders");
+
+    // 1. Transient 409 conflict: retries via rebase without re-running addToTable
+    restCatalog.commitExceptions.add(new CommitFailedException("transient 409"));
+    BatchEvent c2 = createBatchEvent("inventory.customers", 2, "Bob", 200L);
+    BatchEvent o2 = createBatchEvent("inventory.orders", 11, "Order-11", 201L);
+    consumer.handle(createCapturingEvents(List.of(c2, o2)));
+    verify(c2, times(1)).commit();
+    verify(o2, times(1)).commit();
+    // 2 calls from batch 1 + 2 calls from batch 2 (NOT 4 on batch 2, proving rebase reused files)
+    verify(tableOperator, times(4))
+        .addToTable(any(Table.class), anyList(), any(MultiTableTransaction.class));
+    assertEquals(2, restCatalog.readRecords(customersId).size());
+    assertEquals(2, restCatalog.readRecords(ordersId).size());
+
+    // 2. Exhausted conflicts (default retries + 1 attempts): throws CommitFailedException and
+    // deletes all staged files across all attempts
+    Set<Path> filesBeforeExhaustion = restCatalog.listDataAndManifestFiles();
+    restCatalog.enqueueCommitFailures(
+        TableProperties.COMMIT_NUM_RETRIES_DEFAULT + 1,
+        () -> new CommitFailedException("persistent 409"));
+    BatchEvent c3 = createBatchEvent("inventory.customers", 3, "Carol", 300L);
+    assertThrows(
+        CommitFailedException.class, () -> consumer.handle(createCapturingEvents(List.of(c3))));
+    verify(c3, never()).commit();
+    assertEquals(filesBeforeExhaustion, restCatalog.listDataAndManifestFiles());
+
+    // 3. Wrapped CommitStateUnknownException inside CommitFailedException: must NOT retry and must
+    // preserve staged files
+    AtomicInteger attempts = new AtomicInteger();
+    restCatalog.commitExceptions.add(
+        new CommitFailedException(
+            new CommitStateUnknownException(new RuntimeException("ambiguous 409")),
+            "wrapped unknown"));
+    restCatalog.onCommitAttempt = attempts::incrementAndGet;
+    try {
+      BatchEvent c4 = createBatchEvent("inventory.customers", 4, "Dave", 400L);
+      assertThrows(
+          CommitFailedException.class, () -> consumer.handle(createCapturingEvents(List.of(c4))));
+      assertEquals(1, attempts.get());
+      verify(c4, never()).commit();
+      assertTrue(restCatalog.listDataAndManifestFiles().size() > filesBeforeExhaustion.size());
+    } finally {
+      restCatalog.onCommitAttempt = null;
+    }
+
+    // 4. Thread interrupted during retry backoff: restores interrupt status and cleans staged files
+    Set<Path> filesBeforeInterrupt = restCatalog.listDataAndManifestFiles();
+    restCatalog.commitExceptions.add(new CommitFailedException("conflict before interrupt"));
+    restCatalog.onCommitAttempt = () -> Thread.currentThread().interrupt();
+    try {
+      BatchEvent c5 = createBatchEvent("inventory.customers", 5, "Eve", 500L);
+      RuntimeException ex =
+          assertThrows(
+              RuntimeException.class, () -> consumer.handle(createCapturingEvents(List.of(c5))));
+      assertInstanceOf(InterruptedException.class, ex.getCause());
+      assertTrue(Thread.interrupted(), "Interrupt status should be restored");
+      verify(c5, never()).commit();
+      assertEquals(filesBeforeInterrupt, restCatalog.listDataAndManifestFiles());
+    } finally {
+      restCatalog.onCommitAttempt = null;
+      Thread.interrupted();
+    }
+  }
+
+  @Test
+  void testRebaseFailsFastOnIncompatibleConcurrentSchemaEvolution() throws Exception {
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      Table txCustomers = tx.enlist(customersId, restCatalog.loadTable(customersId));
+
+      // Concurrent writer evolves the same table with a different column 'phone' (taking field id
+      // 6), while our already-enlisted transaction still starts from the older schema
+      tableOperator.addToTable(
+          restCatalog.loadTable(customersId),
+          List.of(
+              new JsonEventConverter(
+                  createJsonBatchEvent(
+                      "inventory.customers", 3, "Carol", "c", 201L, "phone", "555-0100"),
+                  globalConfig)),
+          SingleTableTransaction.INSTANCE);
+      Set<Path> filesAfterConcurrentWrite = restCatalog.listDataAndManifestFiles();
+
+      // Batch stages a new column 'email' (also assigned field id 6 against txCustomers' start
+      // schema), causing attempt 1 to conflict and rebase to detect incompatible field IDs
+      tableOperator.addToTable(
+          txCustomers,
+          List.of(
+              new JsonEventConverter(
+                  createJsonBatchEvent(
+                      "inventory.customers", 2, "Bob", "c", 200L, "email", "bob@example.com"),
+                  globalConfig)),
+          tx);
+
+      DebeziumException ex = assertThrows(DebeziumException.class, tx::commit);
+      assertTrue(ex.getMessage().contains("conflicts with concurrent schema evolution"));
+      // Failed commit transitions to FAILED, blocking further operations until close() cleans up
+      assertThrows(
+          IllegalStateException.class,
+          () -> tx.enlist(customersId, restCatalog.loadTable(customersId)));
+      assertThrows(IllegalStateException.class, () -> tx.onCommit(() -> {}));
+      assertThrows(IllegalStateException.class, tx::commit);
+      tx.close();
+      // Staged files from the aborted batch are cleaned up; concurrent writer's files stay intact
+      assertEquals(2, restCatalog.readRecords(customersId).size());
+      assertNotNull(restCatalog.loadTable(customersId).schema().findField("phone"));
+      assertEquals(filesAfterConcurrentWrite, restCatalog.listDataAndManifestFiles());
+    }
+  }
+
+  @Test
+  void testRebaseFailsFastOnUnsupportedMetadataUpdate() throws Exception {
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+    Set<Path> filesBefore = restCatalog.listDataAndManifestFiles();
+
+    restCatalog.commitExceptions.add(new CommitFailedException("transient 409"));
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      Table txCustomers = tx.enlist(customersId, restCatalog.loadTable(customersId));
+      txCustomers.updateProperties().set("custom.prop", "v1").commit();
+      tableOperator.addToTable(
+          txCustomers,
+          List.of(
+              new JsonEventConverter(
+                  createBatchEvent("inventory.customers", 2, "Bob", 200L), globalConfig)),
+          tx);
+
+      DebeziumException ex = assertThrows(DebeziumException.class, tx::commit);
+      assertTrue(ex.getMessage().contains("Unsupported metadata update"));
+    }
+
+    assertEquals(1, restCatalog.readRecords(customersId).size());
+    assertEquals(filesBefore, restCatalog.listDataAndManifestFiles());
+  }
+
+  @Test
+  void testCommitStateUnknownReconciliationAndFilePreservation() throws Exception {
     when(icebergConfig.openlineageEnabled()).thenReturn(true);
     consumer.handle(
         createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
-    Set<Path> filesBefore = restCatalog.listDataAndManifestFiles();
 
+    // 1. Server actually committed before throwing CommitStateUnknownException -> reconciled!
+    restCatalog.commitThenThrowUnknown = true;
+    BatchEvent cReconciled = createBatchEvent("inventory.customers", 2, "Bob", 200L);
+    try (MockedStatic<DebeziumOpenLineageEmitter> emitter =
+        mockStatic(DebeziumOpenLineageEmitter.class)) {
+      consumer.handle(createCapturingEvents(List.of(cReconciled)));
+      emitter.verify(() -> DebeziumOpenLineageEmitter.emit(any(), any(), anyList()), times(1));
+    } finally {
+      restCatalog.commitThenThrowUnknown = false;
+    }
+    verify(cReconciled, times(1)).commit();
+    assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_inventory_customers")).size());
+
+    // 2. Server did NOT commit before throwing CommitStateUnknownException -> fails & preserves
+    // staged files
+    Set<Path> filesBeforeUnknown = restCatalog.listDataAndManifestFiles();
     restCatalog.commitExceptions.add(
         new CommitStateUnknownException(new RuntimeException("504 gateway timeout")));
-    BatchEvent c2 = createBatchEvent("inventory.customers", 2, "Bob", 200L);
+    BatchEvent cUnknown = createBatchEvent("inventory.customers", 3, "Carol", 300L);
     try (MockedStatic<DebeziumOpenLineageEmitter> emitter =
         mockStatic(DebeziumOpenLineageEmitter.class)) {
       assertThrows(
           CommitStateUnknownException.class,
-          () -> consumer.handle(createCapturingEvents(List.of(c2))));
+          () -> consumer.handle(createCapturingEvents(List.of(cUnknown))));
       emitter.verifyNoInteractions();
     }
-    verify(c2, never()).commit();
-    assertTrue(restCatalog.listDataAndManifestFiles().size() > filesBefore.size());
+    verify(cUnknown, never()).commit();
+    assertFalse(restCatalog.listDataAndManifestFiles().equals(filesBeforeUnknown));
+    assertTrue(restCatalog.listDataAndManifestFiles().size() > filesBeforeUnknown.size());
   }
 
   @ParameterizedTest
@@ -442,7 +620,9 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     assertEquals(0, restCatalog.readRecords(tableId("debeziumcdc_inventory_orders")).size());
 
     Set<Path> filesBeforeFailure = restCatalog.listDataAndManifestFiles();
-    restCatalog.commitExceptions.add(new CommitFailedException("Upsert conflict"));
+    restCatalog.enqueueCommitFailures(
+        TableProperties.COMMIT_NUM_RETRIES_DEFAULT + 1,
+        () -> new CommitFailedException("Upsert conflict"));
     assertThrows(
         CommitFailedException.class,
         () ->
@@ -482,7 +662,9 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     when(icebergConfig.openlineageEnabled()).thenReturn(true);
     try (MockedStatic<DebeziumOpenLineageEmitter> emitter =
         mockStatic(DebeziumOpenLineageEmitter.class)) {
-      restCatalog.commitExceptions.add(new CommitFailedException("Simulated failure"));
+      restCatalog.enqueueCommitFailures(
+          TableProperties.COMMIT_NUM_RETRIES_DEFAULT + 1,
+          () -> new CommitFailedException("Simulated failure"));
       assertThrows(
           CommitFailedException.class,
           () ->
@@ -622,12 +804,20 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     private final InMemoryCatalog delegate = new InMemoryCatalog();
     final List<List<TableCommit>> committedBatches = new ArrayList<>();
     final Queue<RuntimeException> commitExceptions = new ArrayDeque<>();
+    boolean commitThenThrowUnknown = false;
+    Runnable onCommitAttempt = null;
 
     TestRestCatalog(Path warehouseDir) throws Exception {
       this.warehouseDir = warehouseDir;
       delegate.initialize(
           "test-rest", Map.of(CatalogProperties.WAREHOUSE_LOCATION, warehouseDir.toString()));
       setField(delegate, "io", localFileIO());
+    }
+
+    void enqueueCommitFailures(int count, Supplier<RuntimeException> factory) {
+      for (int i = 0; i < count; i++) {
+        commitExceptions.add(factory.get());
+      }
     }
 
     Set<Path> listDataAndManifestFiles() throws IOException {
@@ -646,6 +836,37 @@ class IcebergChangeConsumerMultiTableTransactionTest {
                 })
             .collect(Collectors.toSet());
       }
+    }
+
+    Set<Path> listParquetFiles() throws IOException {
+      return listDataAndManifestFiles().stream()
+          .filter(p -> p.getFileName().toString().endsWith(".parquet"))
+          .collect(Collectors.toSet());
+    }
+
+    Set<Path> listAvroFiles() throws IOException {
+      return listDataAndManifestFiles().stream()
+          .filter(p -> p.getFileName().toString().endsWith(".avro"))
+          .collect(Collectors.toSet());
+    }
+
+    Set<Path> liveManifestAndListPaths(TableIdentifier tableId) {
+      Table table = loadTable(tableId);
+      Set<Path> paths = new java.util.HashSet<>();
+      table
+          .snapshots()
+          .forEach(
+              s -> {
+                if (s.manifestListLocation() != null) {
+                  paths.add(toPath(s.manifestListLocation()));
+                }
+                s.allManifests(table.io()).forEach(m -> paths.add(toPath(m.path())));
+              });
+      return paths;
+    }
+
+    private static Path toPath(String location) {
+      return location.startsWith("file:") ? Path.of(URI.create(location)) : Path.of(location);
     }
 
     List<Record> readRecords(TableIdentifier tableId) throws IOException {
@@ -681,6 +902,9 @@ class IcebergChangeConsumerMultiTableTransactionTest {
 
     @Override
     public void commitTransaction(List<TableCommit> commits) {
+      if (onCommitAttempt != null) {
+        onCommitAttempt.run();
+      }
       RuntimeException failure = commitExceptions.poll();
       if (failure != null) {
         throw failure;
@@ -703,6 +927,9 @@ class IcebergChangeConsumerMultiTableTransactionTest {
         tables.get(i).operations().commit(current.get(i), updated.get(i));
       }
       committedBatches.add(List.copyOf(commits));
+      if (commitThenThrowUnknown) {
+        throw new CommitStateUnknownException(new RuntimeException("504 after server commit"));
+      }
     }
 
     private static FileIO localFileIO() {

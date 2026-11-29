@@ -9,9 +9,14 @@
 package io.debezium.server.iceberg;
 
 import com.google.common.collect.Lists;
+import io.debezium.DebeziumException;
+import io.debezium.server.iceberg.converter.EventConverter;
+import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.testresources.CatalogRest;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
+import io.debezium.server.iceberg.transaction.MultiTableTransaction;
+import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.QuarkusTestProfile;
@@ -19,10 +24,13 @@ import io.quarkus.test.junit.TestProfile;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.rest.RESTCatalog;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -106,6 +114,106 @@ public class IcebergChangeConsumerMultiTableTransactionRestIT extends BaseTest {
                 return false;
               }
             });
+  }
+
+  @Test
+  public void testRealRestCatalogConflictRebaseAndAtomicRollback() throws Exception {
+    RESTCatalog restCatalog =
+        Assertions.assertInstanceOf(RESTCatalog.class, consumer.icebergCatalog);
+    String ns = consumer.config.iceberg().namespace();
+    TableIdentifier tableAId = TableIdentifier.of(Namespace.of(ns), "debeziumcdc_rest_tx_a");
+    TableIdentifier tableBId = TableIdentifier.of(Namespace.of(ns), "debeziumcdc_rest_tx_b");
+
+    // Seed two tables in the live REST catalog
+    EventConverter seedA = event("rest_tx_a", 1, "Alice", 100L, null, null);
+    EventConverter seedB = event("rest_tx_b", 1, "Order-1", 101L, null, null);
+    icebergTableOperator.addToTable(
+        consumer.loadIcebergTable(tableAId, seedA),
+        List.of(seedA),
+        SingleTableTransaction.INSTANCE);
+    icebergTableOperator.addToTable(
+        consumer.loadIcebergTable(tableBId, seedB),
+        List.of(seedB),
+        SingleTableTransaction.INSTANCE);
+
+    // 1. Real HTTP 409 conflict on table B -> MultiTableTransaction reloads, rebases staged
+    // Parquet files, and commits both tables atomically on retry
+    AtomicBoolean onCommitRan = new AtomicBoolean(false);
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      Table txA = tx.enlist(tableAId, restCatalog.loadTable(tableAId));
+      Table txB = tx.enlist(tableBId, restCatalog.loadTable(tableBId));
+
+      // Concurrent writer advances table B directly on the REST catalog
+      icebergTableOperator.addToTable(
+          restCatalog.loadTable(tableBId),
+          List.of(event("rest_tx_b", 2, "ConcurrentOrder", 200L, null, null)),
+          SingleTableTransaction.INSTANCE);
+
+      icebergTableOperator.addToTable(
+          txA, List.of(event("rest_tx_a", 2, "RebasedBob", 201L, null, null)), tx);
+      icebergTableOperator.addToTable(
+          txB, List.of(event("rest_tx_b", 3, "RebasedOrder", 202L, null, null)), tx);
+      tx.onCommit(() -> onCommitRan.set(true));
+
+      tx.commit();
+    }
+
+    Assertions.assertTrue(onCommitRan.get());
+    Assertions.assertEquals(2, readRecords(tableAId).size());
+    Assertions.assertEquals(3, readRecords(tableBId).size());
+
+    // 2. Real REST catalog conflict with incompatible concurrent schema evolution on table B ->
+    // fails fast and rolls back both tables atomically (table A snapshot does not advance)
+    long snapshotABeforeFailure = restCatalog.loadTable(tableAId).currentSnapshot().snapshotId();
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      Table txA = tx.enlist(tableAId, restCatalog.loadTable(tableAId));
+      Table txB = tx.enlist(tableBId, restCatalog.loadTable(tableBId));
+
+      // Concurrent writer evolves table B with column 'phone'
+      icebergTableOperator.addToTable(
+          restCatalog.loadTable(tableBId),
+          List.of(event("rest_tx_b", 4, "ConcurrentWithPhone", 300L, "phone", "555-0100")),
+          SingleTableTransaction.INSTANCE);
+
+      // Stage valid row on table A + conflicting schema column 'email' on table B
+      icebergTableOperator.addToTable(
+          txA, List.of(event("rest_tx_a", 3, "ShouldRollbackA", 301L, null, null)), tx);
+      icebergTableOperator.addToTable(
+          txB, List.of(event("rest_tx_b", 5, "ShouldRollbackB", 302L, "email", "b@ex.com")), tx);
+
+      DebeziumException ex = Assertions.assertThrows(DebeziumException.class, tx::commit);
+      Assertions.assertTrue(ex.getMessage().contains("conflicts with concurrent schema evolution"));
+    }
+
+    restCatalog.invalidateTable(tableAId);
+    restCatalog.invalidateTable(tableBId);
+    Assertions.assertEquals(
+        snapshotABeforeFailure, restCatalog.loadTable(tableAId).currentSnapshot().snapshotId());
+    Assertions.assertEquals(2, readRecords(tableAId).size());
+    Assertions.assertNotNull(restCatalog.loadTable(tableBId).schema().findField("phone"));
+    Assertions.assertNull(restCatalog.loadTable(tableBId).schema().findField("email"));
+    Assertions.assertEquals(4, readRecords(tableBId).size());
+  }
+
+  private JsonEventConverter event(
+      String destination, int id, String name, long ts, String extraField, String extraValue) {
+    eventBuilder
+        .destination(destination)
+        .addKeyField("id", id)
+        .addField("first_name", name)
+        .addField("__op", "c")
+        .addField("__source_ts_ns", ts)
+        .addField("__deleted", false);
+    if (extraField != null) {
+      eventBuilder.addField(extraField, extraValue);
+    }
+    return eventBuilder.build();
+  }
+
+  private List<Record> readRecords(TableIdentifier tableId) throws Exception {
+    try (CloseableIterable<Record> records = getTableDataV2(tableId)) {
+      return Lists.newArrayList(records);
+    }
   }
 
   public static class TestProfile implements QuarkusTestProfile {

@@ -10,7 +10,11 @@ package io.debezium.server.iceberg.transaction;
 
 import io.debezium.DebeziumException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -18,19 +22,26 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.MetadataUpdate;
+import org.apache.iceberg.RowDelta;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotChanges;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableCommit;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.util.Tasks;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,6 +49,12 @@ import org.slf4j.LoggerFactory;
  * {@link BatchTransaction} implementation that stages updates across multiple Iceberg tables using
  * per-table {@link Transaction} instances and commits them atomically via {@link
  * RESTCatalog#commitTransaction(List)}.
+ *
+ * <p>On {@link CommitFailedException} conflicts, tables are reloaded and staged schema/file changes
+ * are rebased onto the latest metadata (reusing already-written Parquet files) using Iceberg's
+ * {@link Tasks} retry and exponential backoff defaults. On {@link CommitStateUnknownException},
+ * staged snapshot IDs are reconciled against the catalog before failing, preserving uncommitted
+ * files when outcome remains unknown.
  */
 public class MultiTableTransaction implements BatchTransaction {
 
@@ -46,14 +63,16 @@ public class MultiTableTransaction implements BatchTransaction {
   private enum State {
     OPEN,
     COMMITTED,
+    FAILED,
     CLOSED
   }
 
   private final RESTCatalog restCatalog;
-  private final Map<TableIdentifier, Transaction> transactions = new ConcurrentHashMap<>();
+  private final Map<TableIdentifier, BaseTransaction> transactions = new ConcurrentHashMap<>();
   private final List<Runnable> onCommitActions = new CopyOnWriteArrayList<>();
+  private final List<BaseTransaction> failedAttempts = new ArrayList<>();
   private volatile State state = State.OPEN;
-  private volatile boolean cleanupAllowed = true;
+  private boolean cleanupAllowed = true;
 
   public MultiTableTransaction(RESTCatalog restCatalog) {
     this.restCatalog = Objects.requireNonNull(restCatalog, "restCatalog must not be null");
@@ -63,11 +82,8 @@ public class MultiTableTransaction implements BatchTransaction {
   public Table enlist(TableIdentifier tableId, Table icebergTable) {
     Objects.requireNonNull(tableId, "tableId must not be null");
     Objects.requireNonNull(icebergTable, "icebergTable must not be null");
-    if (state != State.OPEN) {
-      throw new IllegalStateException(
-          "Cannot enlist table after transaction has been committed or closed: " + tableId);
-    }
-    return transactions.computeIfAbsent(tableId, id -> icebergTable.newTransaction()).table();
+    requireOpen("enlist table " + tableId);
+    return transactions.computeIfAbsent(tableId, id -> newBaseTransaction(icebergTable)).table();
   }
 
   @Override
@@ -78,46 +94,36 @@ public class MultiTableTransaction implements BatchTransaction {
   @Override
   public void onCommit(Runnable action) {
     Objects.requireNonNull(action, "action must not be null");
-    if (state != State.OPEN) {
-      throw new IllegalStateException(
-          "Cannot register onCommit action after transaction has been committed or closed");
-    }
+    requireOpen("register onCommit action");
     onCommitActions.add(action);
   }
 
   @Override
   public void commit() {
-    if (state == State.CLOSED) {
-      throw new IllegalStateException("Cannot commit a closed transaction");
-    }
-    if (state == State.COMMITTED) {
-      throw new IllegalStateException("Transaction has already been committed");
-    }
+    requireOpen("commit");
 
-    List<TableCommit> tableCommits = new ArrayList<>();
+    Map<TableIdentifier, BaseTransaction> staged = new LinkedHashMap<>();
     transactions.entrySet().stream()
+        .filter(entry -> hasChanges(entry.getValue()))
         .sorted(Comparator.comparing(e -> e.getKey().toString()))
-        .forEach(
-            entry -> {
-              Transaction tx = entry.getValue();
-              if (!(tx instanceof BaseTransaction baseTx)) {
-                throw new DebeziumException(
-                    "Unsupported Iceberg transaction type for multi-table commit: "
-                        + tx.getClass().getName());
-              }
-              if (hasChanges(baseTx)) {
-                tableCommits.add(
-                    TableCommit.create(
-                        entry.getKey(), baseTx.startMetadata(), baseTx.currentMetadata()));
-              }
-            });
+        .forEach(entry -> staged.put(entry.getKey(), entry.getValue()));
 
-    if (!tableCommits.isEmpty()) {
-      LOGGER.debug("Committing multi-table transaction with {} table commits", tableCommits.size());
-      commitToCatalog(tableCommits);
+    try {
+      if (!staged.isEmpty()) {
+        commitWithRetry(staged);
+      }
+    } catch (Throwable t) {
+      state = State.FAILED;
+      throw t;
     }
+
     state = State.COMMITTED;
-    onCommitActions.forEach(SingleTableTransaction::runCommitAction);
+    if (!failedAttempts.isEmpty()) {
+      // Only delete manifests/manifest-lists from rejected attempts; the committed attempt reuses
+      // the underlying data and delete Parquet files.
+      deleteFiles(List.of(), failedAttempts, "rejected-attempt manifest");
+    }
+    onCommitActions.forEach(this::runCommitAction);
   }
 
   @Override
@@ -140,51 +146,242 @@ public class MultiTableTransaction implements BatchTransaction {
       return;
     }
 
-    for (Map.Entry<TableIdentifier, Transaction> entry : transactions.entrySet()) {
-      if (entry.getValue() instanceof BaseTransaction baseTx && hasChanges(baseTx)) {
-        cleanupUncommittedFiles(entry.getKey(), baseTx);
-      }
-    }
+    deleteFiles(transactions.values(), failedAttempts, "uncommitted");
   }
 
-  private void commitToCatalog(List<TableCommit> tableCommits) {
+  private void commitWithRetry(Map<TableIdentifier, BaseTransaction> staged) {
+    AtomicInteger attempt = new AtomicInteger();
+
+    Tasks.foreach(staged)
+        .retry(TableProperties.COMMIT_NUM_RETRIES_DEFAULT)
+        .exponentialBackoff(
+            TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT,
+            TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT,
+            TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT,
+            2.0)
+        .shouldRetryTest(MultiTableTransaction::isRetryableConflict)
+        .throwFailureWhenFinished()
+        .run(batch -> executeCommitAttempt(batch, attempt.incrementAndGet()));
+  }
+
+  private void executeCommitAttempt(Map<TableIdentifier, BaseTransaction> staged, int attempt) {
+    boolean retry = attempt > 1;
+    List<BaseTransaction> attemptTxs = new ArrayList<>(staged.size());
+    List<TableCommit> tableCommits = new ArrayList<>(staged.size());
+
     try {
-      restCatalog.commitTransaction(tableCommits);
-      invalidateTables(tableCommits.stream().map(TableCommit::identifier).toList());
+      for (Map.Entry<TableIdentifier, BaseTransaction> entry : staged.entrySet()) {
+        TableIdentifier tableId = entry.getKey();
+        BaseTransaction tx = retry ? rebase(tableId, entry.getValue()) : entry.getValue();
+        attemptTxs.add(tx);
+        tableCommits.add(TableCommit.create(tableId, tx.startMetadata(), tx.currentMetadata()));
+      }
+      commitToCatalog(tableCommits, staged.keySet(), attempt);
     } catch (Throwable t) {
-      cleanupAllowed = isCleanableFailure(t);
+      failedAttempts.addAll(attemptTxs);
       throw t;
     }
   }
 
-  private void cleanupUncommittedFiles(TableIdentifier tableId, BaseTransaction baseTx) {
+  private void commitToCatalog(
+      List<TableCommit> tableCommits, Set<TableIdentifier> tableIds, int attempt) {
     try {
-      FileIO io = baseTx.underlyingOps().io();
-      Set<String> filesToDelete = new LinkedHashSet<>();
-      for (MetadataUpdate change : baseTx.currentMetadata().changes()) {
-        if (change instanceof MetadataUpdate.AddSnapshot addSnapshot
-            && baseTx.startMetadata().snapshot(addSnapshot.snapshot().snapshotId()) == null) {
-          Snapshot snapshot = addSnapshot.snapshot();
-          SnapshotChanges changes =
-              SnapshotChanges.builderFor(baseTx.table()).snapshot(snapshot).build();
-          changes.addedDataFiles().forEach(df -> filesToDelete.add(df.location()));
-          changes.addedDeleteFiles().forEach(df -> filesToDelete.add(df.location()));
-          snapshot.allManifests(io).stream()
-              .filter(m -> Objects.equals(m.snapshotId(), snapshot.snapshotId()))
-              .forEach(m -> filesToDelete.add(m.path()));
-          if (snapshot.manifestListLocation() != null) {
-            filesToDelete.add(snapshot.manifestListLocation());
-          }
+      LOGGER.debug(
+          "Committing multi-table transaction with {} table commits (attempt {})",
+          tableCommits.size(),
+          attempt);
+      restCatalog.commitTransaction(tableCommits);
+      invalidateTables(tableIds);
+    } catch (CommitStateUnknownException e) {
+      if (reconcileCommitted(tableCommits, e)) {
+        LOGGER.info(
+            "Reconciled multi-table transaction after CommitStateUnknownException; commit succeeded on server");
+        return;
+      }
+      cleanupAllowed = false;
+      throw e;
+    } catch (Throwable t) {
+      if (!isCleanableFailure(t)) {
+        cleanupAllowed = false;
+      }
+      throw t;
+    }
+  }
+
+  private boolean reconcileCommitted(
+      List<TableCommit> tableCommits, CommitStateUnknownException originalError) {
+    Map<TableIdentifier, List<Long>> expectedSnapshots = new LinkedHashMap<>();
+    for (TableCommit tc : tableCommits) {
+      List<Long> snapshotIds =
+          stagedSnapshots(tc.updates()).stream().map(Snapshot::snapshotId).toList();
+      if (snapshotIds.isEmpty()) {
+        return false;
+      }
+      expectedSnapshots.put(tc.identifier(), snapshotIds);
+    }
+
+    try {
+      for (Map.Entry<TableIdentifier, List<Long>> entry : expectedSnapshots.entrySet()) {
+        restCatalog.invalidateTable(entry.getKey());
+        Table refreshed = restCatalog.loadTable(entry.getKey());
+        if (entry.getValue().stream().anyMatch(id -> refreshed.snapshot(id) == null)) {
+          return false;
         }
       }
-      if (!filesToDelete.isEmpty()) {
-        LOGGER.debug(
-            "Cleaning up {} uncommitted files for table {}", filesToDelete.size(), tableId);
-        CatalogUtil.deleteFiles(io, filesToDelete, "uncommitted");
+      return true;
+    } catch (RuntimeException reconEx) {
+      originalError.addSuppressed(reconEx);
+      return false;
+    }
+  }
+
+  /**
+   * Reloads {@code tableId} from the catalog and replays the schema updates and staged data/delete
+   * files of {@code stagedTx} onto a fresh {@link BaseTransaction}, reusing written Parquet files.
+   */
+  private BaseTransaction rebase(TableIdentifier tableId, BaseTransaction stagedTx) {
+    restCatalog.invalidateTable(tableId);
+    BaseTransaction rebased = newBaseTransaction(restCatalog.loadTable(tableId));
+    try {
+      replayUpdates(rebased, tableId, stagedTx);
+      return rebased;
+    } catch (Throwable t) {
+      // Preserve any manifests written before failure so close() can clean them up.
+      failedAttempts.add(rebased);
+      throw t;
+    }
+  }
+
+  private static void replayUpdates(
+      BaseTransaction rebased, TableIdentifier tableId, BaseTransaction stagedTx) {
+    for (MetadataUpdate update : stagedTx.currentMetadata().changes()) {
+      if (update instanceof MetadataUpdate.AddSchema addSchema) {
+        replaySchema(rebased, tableId, addSchema.schema());
+      } else if (update instanceof MetadataUpdate.AddSnapshot addSnapshot) {
+        replaySnapshot(rebased, tableId, stagedTx.table(), addSnapshot.snapshot());
+      } else if (!(update instanceof MetadataUpdate.SetCurrentSchema
+          || update instanceof MetadataUpdate.SetSnapshotRef)) {
+        throw new DebeziumException(
+            "Unsupported metadata update "
+                + update.getClass().getSimpleName()
+                + " for table "
+                + tableId
+                + "; cannot rebase commit on retry");
+      }
+    }
+  }
+
+  private static void replaySchema(Transaction tx, TableIdentifier tableId, Schema stagedSchema) {
+    if (tx.table().schema().sameSchema(stagedSchema)) {
+      return;
+    }
+    tx.updateSchema()
+        .unionByNameWith(stagedSchema)
+        .setIdentifierFields(stagedSchema.identifierFieldNames())
+        .commit();
+    if (!tx.table().schema().sameSchema(stagedSchema)) {
+      throw new DebeziumException(
+          "Schema change of table "
+              + tableId
+              + " conflicts with concurrent schema evolution; cannot rebase commit on retry");
+    }
+  }
+
+  private static void replaySnapshot(
+      Transaction rebased, TableIdentifier tableId, Table stagedTable, Snapshot snapshot) {
+    SnapshotChanges changes = SnapshotChanges.builderFor(stagedTable).snapshot(snapshot).build();
+    if (changes.removedDataFiles().iterator().hasNext()
+        || changes.removedDeleteFiles().iterator().hasNext()) {
+      throw new DebeziumException(
+          "Snapshot of table " + tableId + " removes files; cannot rebase commit on retry");
+    }
+
+    if (changes.addedDeleteFiles().iterator().hasNext()) {
+      RowDelta rowDelta = rebased.newRowDelta();
+      changes.addedDataFiles().forEach(rowDelta::addRows);
+      changes.addedDeleteFiles().forEach(rowDelta::addDeletes);
+      rowDelta.commit();
+    } else {
+      AppendFiles append = rebased.newAppend();
+      changes.addedDataFiles().forEach(append::appendFile);
+      append.commit();
+    }
+  }
+
+  private void deleteFiles(
+      Collection<BaseTransaction> contentTxs,
+      Collection<BaseTransaction> manifestOnlyTxs,
+      String fileType) {
+    Map<FileIO, Set<String>> filesByIo = new IdentityHashMap<>();
+    Set<BaseTransaction> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    for (BaseTransaction tx : contentTxs) {
+      if (visited.add(tx)) {
+        collectFiles(tx, true, filesByIo);
+      }
+    }
+    for (BaseTransaction tx : manifestOnlyTxs) {
+      if (visited.add(tx)) {
+        collectFiles(tx, false, filesByIo);
+      }
+    }
+    if (filesByIo.isEmpty()) {
+      return;
+    }
+
+    // CatalogUtil.deleteFiles uses Iceberg Tasks.runParallel, which aborts if the calling thread
+    // is already interrupted (e.g. shutdown during parallel upload or retry backoff).
+    boolean wasInterrupted = Thread.interrupted();
+    try {
+      filesByIo.forEach(
+          (io, files) -> {
+            if (!files.isEmpty()) {
+              try {
+                LOGGER.debug("Cleaning up {} {} files", files.size(), fileType);
+                CatalogUtil.deleteFiles(io, files, fileType);
+              } catch (Exception e) {
+                LOGGER.warn("Failed to clean up {} files", fileType, e);
+              }
+            }
+          });
+    } finally {
+      if (wasInterrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  private static void collectFiles(
+      BaseTransaction baseTx, boolean includeContentFiles, Map<FileIO, Set<String>> filesByIo) {
+    if (!hasChanges(baseTx)) {
+      return;
+    }
+    try {
+      FileIO io = baseTx.underlyingOps().io();
+      Set<String> files = filesByIo.computeIfAbsent(io, k -> new LinkedHashSet<>());
+      for (Snapshot snapshot : stagedSnapshots(baseTx.currentMetadata().changes())) {
+        if (includeContentFiles) {
+          SnapshotChanges changes =
+              SnapshotChanges.builderFor(baseTx.table()).snapshot(snapshot).build();
+          changes.addedDataFiles().forEach(df -> files.add(df.location()));
+          changes.addedDeleteFiles().forEach(df -> files.add(df.location()));
+        }
+        snapshot.allManifests(io).stream()
+            .filter(m -> Objects.equals(m.snapshotId(), snapshot.snapshotId()))
+            .forEach(m -> files.add(m.path()));
+        if (snapshot.manifestListLocation() != null) {
+          files.add(snapshot.manifestListLocation());
+        }
       }
     } catch (Exception e) {
-      LOGGER.warn("Failed to clean up uncommitted files for table {}", tableId, e);
+      LOGGER.warn("Failed to collect uncommitted files for table {}", baseTx.table().name(), e);
     }
+  }
+
+  private static List<Snapshot> stagedSnapshots(List<MetadataUpdate> updates) {
+    return updates.stream()
+        .filter(MetadataUpdate.AddSnapshot.class::isInstance)
+        .map(u -> ((MetadataUpdate.AddSnapshot) u).snapshot())
+        .toList();
   }
 
   private void invalidateTables(Iterable<TableIdentifier> tableIds) {
@@ -197,8 +394,22 @@ public class MultiTableTransaction implements BatchTransaction {
     }
   }
 
+  private static BaseTransaction newBaseTransaction(Table table) {
+    Transaction tx = table.newTransaction();
+    if (tx instanceof BaseTransaction baseTx) {
+      return baseTx;
+    }
+    throw new DebeziumException(
+        "Unsupported Iceberg transaction type for multi-table commit: "
+            + (tx == null ? "null" : tx.getClass().getName()));
+  }
+
   private static boolean hasChanges(BaseTransaction baseTx) {
     return baseTx.startMetadata() != baseTx.currentMetadata();
+  }
+
+  private static boolean isRetryableConflict(Throwable t) {
+    return t instanceof CommitFailedException && !hasCommitStateUnknownCause(t);
   }
 
   private static boolean isCleanableFailure(Throwable t) {
@@ -214,5 +425,11 @@ public class MultiTableTransaction implements BatchTransaction {
       current = current.getCause();
     }
     return false;
+  }
+
+  private void requireOpen(String action) {
+    if (state != State.OPEN) {
+      throw new IllegalStateException("Cannot " + action + " when transaction state is " + state);
+    }
   }
 }

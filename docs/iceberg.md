@@ -249,10 +249,9 @@ debezium.source.offset.commit.policy=io.debezium.engine.spi.OffsetCommitPolicy$A
 * **Catalog requirement:** Requires an Iceberg `RESTCatalog` that supports multi-table transactions (the consumer fails fast at startup for non-REST catalogs).
 * **Compatibility:** Works with sequential and parallel uploads (`debezium.sink.batch.concurrent-uploads > 1`), append and `upsert=true` modes, and automatic schema evolution (`allow-field-addition=true`).
 * **New tables:** Tables discovered for the first time in a batch are created empty first, then populated atomically as part of the batch transaction.
-* **Failure cleanup:** If staging or the catalog commit fails with a cleanable error, uncommitted data and manifest files are cleaned up automatically. If the catalog response times out with an unknown commit outcome, files are preserved untouched so they can be reconciled or cleaned up later via Iceberg's `remove_orphan_files` procedure.
+* **Conflict & timeout handling:** Retries `CommitFailedException` conflicts using Iceberg's default commit retry settings (up to 4 retries with exponential backoff and jitter) by rebasing staged schema and data/delete files onto refreshed table metadata (reusing already-written Parquet files and cleaning rejected-attempt manifests on commit). On `CommitStateUnknownException`, reconciles staged snapshot IDs against the catalog before failing.
+* **Failure cleanup:** If staging or the catalog commit fails with a cleanable error, uncommitted data and manifest files are cleaned up automatically. If a commit outcome remains unknown after reconciliation, files are preserved untouched so they can be cleaned up later via Iceberg's `remove_orphan_files` procedure.
 * **Offset persistence:** Debezium persists source offsets separately after the batch returns (at-least-once delivery across crashes immediately after commit). Enable `debezium.sink.iceberg.upsert=true` if you need idempotent replay on restart.
-
-See [ADR-0001](adr/0001-multi-table-transaction.md) for architecture details and failure guarantees.
 
 ## Debezium Offset Storage
 
