@@ -515,12 +515,44 @@ class IcebergChangeConsumerMultiTableTransactionTest {
 
       DebeziumException ex = assertThrows(DebeziumException.class, tx::commit);
       assertTrue(ex.getMessage().contains("conflicts with concurrent schema evolution"));
+      // Failed commit transitions to FAILED, blocking further operations until close() cleans up
+      assertThrows(
+          IllegalStateException.class,
+          () -> tx.enlist(customersId, restCatalog.loadTable(customersId)));
+      assertThrows(IllegalStateException.class, () -> tx.onCommit(() -> {}));
+      assertThrows(IllegalStateException.class, tx::commit);
       tx.close();
       // Staged files from the aborted batch are cleaned up; concurrent writer's files stay intact
       assertEquals(2, restCatalog.readRecords(customersId).size());
       assertNotNull(restCatalog.loadTable(customersId).schema().findField("phone"));
       assertEquals(filesAfterConcurrentWrite, restCatalog.listDataAndManifestFiles());
     }
+  }
+
+  @Test
+  void testRebaseFailsFastOnUnsupportedMetadataUpdate() throws Exception {
+    consumer.handle(
+        createCapturingEvents(List.of(createBatchEvent("inventory.customers", 1, "Alice", 100L))));
+    TableIdentifier customersId = tableId("debeziumcdc_inventory_customers");
+    Set<Path> filesBefore = restCatalog.listDataAndManifestFiles();
+
+    restCatalog.commitExceptions.add(new CommitFailedException("transient 409"));
+    try (MultiTableTransaction tx = new MultiTableTransaction(restCatalog)) {
+      Table txCustomers = tx.enlist(customersId, restCatalog.loadTable(customersId));
+      txCustomers.updateProperties().set("custom.prop", "v1").commit();
+      tableOperator.addToTable(
+          txCustomers,
+          List.of(
+              new JsonEventConverter(
+                  createBatchEvent("inventory.customers", 2, "Bob", 200L), globalConfig)),
+          tx);
+
+      DebeziumException ex = assertThrows(DebeziumException.class, tx::commit);
+      assertTrue(ex.getMessage().contains("Unsupported metadata update"));
+    }
+
+    assertEquals(1, restCatalog.readRecords(customersId).size());
+    assertEquals(filesBefore, restCatalog.listDataAndManifestFiles());
   }
 
   @Test
