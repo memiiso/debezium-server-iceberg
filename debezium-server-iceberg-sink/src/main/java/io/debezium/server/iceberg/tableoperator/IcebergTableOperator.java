@@ -20,6 +20,7 @@ import io.debezium.server.iceberg.converter.SchemaConverter;
 import io.debezium.server.iceberg.deduplication.BatchDeduplicator;
 import io.debezium.server.iceberg.deduplication.RetainLastBatchDeduplicator;
 import io.debezium.server.iceberg.deduplication.TimestampAndOpBatchDeduplicator;
+import io.debezium.server.iceberg.transaction.BatchTransaction;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.Dependent;
 import jakarta.inject.Inject;
@@ -28,12 +29,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.io.BaseTaskWriter;
@@ -97,20 +100,35 @@ public class IcebergTableOperator {
    * @param newSchema
    */
   private void applyFieldAddition(Table icebergTable, Schema newSchema) {
-
-    UpdateSchema us =
-        icebergTable
-            .updateSchema()
-            .unionByNameWith(newSchema)
-            .setIdentifierFields(newSchema.identifierFieldNames());
-    Schema newSchemaCombined = us.apply();
+    Schema newSchemaCombined = previewSchema(icebergTable, newSchema);
 
     // @NOTE avoid committing when there is no schema change. commit creates new commit even when
     // there is no change!
     if (!icebergTable.schema().sameSchema(newSchemaCombined)) {
       LOGGER.warn("Extending schema of {}", icebergTable.name());
-      us.commit();
+      icebergTable
+          .updateSchema()
+          .unionByNameWith(newSchema)
+          .setIdentifierFields(newSchema.identifierFieldNames())
+          .commit();
     }
+  }
+
+  /**
+   * Computes the merged schema in memory without mutating pending state on an Iceberg {@code
+   * BaseTransaction} (which rejects subsequent operations if an {@code UpdateSchema} is left
+   * uncommitted).
+   */
+  private Schema previewSchema(Table icebergTable, Schema newSchema) {
+    Table previewTable =
+        (icebergTable instanceof HasTableOperations opsTable)
+            ? new BaseTable(opsTable.operations(), icebergTable.name())
+            : icebergTable;
+    return previewTable
+        .updateSchema()
+        .unionByNameWith(newSchema)
+        .setIdentifierFields(newSchema.identifierFieldNames())
+        .apply();
   }
 
   /**
@@ -125,8 +143,11 @@ public class IcebergTableOperator {
    *
    * @param icebergTable
    * @param events
+   * @param batchTransaction active batch transaction
    */
-  public void addToTable(Table icebergTable, List<EventConverter> events) {
+  public void addToTable(
+      Table icebergTable, List<EventConverter> events, BatchTransaction batchTransaction) {
+    Objects.requireNonNull(batchTransaction, "batchTransaction must not be null");
 
     // when operation mode is not upsert deduplicate the events to avoid inserting duplicate row
     if (config.iceberg().upsert() && !icebergTable.schema().identifierFieldIds().isEmpty()) {
@@ -135,7 +156,7 @@ public class IcebergTableOperator {
 
     if (!config.iceberg().allowFieldAddition()) {
       // if field additions not enabled add set of events to table
-      addToTablePerSchema(icebergTable, events);
+      addToTablePerSchema(icebergTable, events, batchTransaction);
     } else {
       Map<SchemaConverter, List<EventConverter>> eventsGroupedBySchema =
           events.stream()
@@ -157,7 +178,7 @@ public class IcebergTableOperator {
                 .get(0)
                 .icebergSchema(config.iceberg().createIdentifierFields()));
         // add set of events to table
-        addToTablePerSchema(icebergTable, schemaEvents.getValue());
+        addToTablePerSchema(icebergTable, schemaEvents.getValue(), batchTransaction);
       }
     }
   }
@@ -167,8 +188,10 @@ public class IcebergTableOperator {
    *
    * @param icebergTable
    * @param events
+   * @param batchTransaction active batch transaction
    */
-  private void addToTablePerSchema(Table icebergTable, List<EventConverter> events) {
+  private void addToTablePerSchema(
+      Table icebergTable, List<EventConverter> events, BatchTransaction batchTransaction) {
     // Initialize a task writer to write both INSERT and equality DELETE.
     final Schema tableSchema = icebergTable.schema();
     BaseTaskWriter<Record> writer = writerFactory.create(icebergTable);
@@ -196,7 +219,8 @@ public class IcebergTableOperator {
     } catch (Exception ex) {
       // once a commit was attempted the files may already be referenced by the table (e.g.
       // CommitStateUnknownException), only delete them when iceberg reports the failure cleanable
-      if (files == null || ex instanceof CleanableFailure) {
+      // or when operations were only staged in memory
+      if (files == null || batchTransaction.isStaged() || ex instanceof CleanableFailure) {
         try {
           writer.abort();
         } catch (Exception e) {
@@ -207,16 +231,20 @@ public class IcebergTableOperator {
           "Failed to write data to table:`" + icebergTable.name() + "`", ex);
     }
 
-    LOGGER.info("Committed {} events to table! {}", events.size(), icebergTable.location());
+    final int eventCount = events.size();
+    batchTransaction.onCommit(
+        () -> {
+          LOGGER.info("Committed {} events to table! {}", eventCount, icebergTable.location());
 
-    // Emit OpenLineage output dataset metadata after successful commit
-    if (config.iceberg().openlineageEnabled()) {
-      try {
-        emitOpenLineageEvent(icebergTable);
-      } catch (Exception e) {
-        LOGGER.debug("OpenLineage emission failed (non-critical)", e);
-      }
-    }
+          // Emit OpenLineage output dataset metadata after successful commit
+          if (config.iceberg().openlineageEnabled()) {
+            try {
+              emitOpenLineageEvent(icebergTable);
+            } catch (Exception e) {
+              LOGGER.debug("OpenLineage emission failed (non-critical)", e);
+            }
+          }
+        });
   }
 
   private ConnectorContext getOpenLineageContext() {

@@ -44,6 +44,7 @@ When event and key schema information is enabled (`debezium.format.value.schemas
 | `debezium.sink.batch.concurrent-uploads`                     | `1`                                                           | The number of parallel threads to use for uploading data to Iceberg tables. When set to a value greater than 1, the consumer will write to multiple tables concurrently.                                                                                                                                          |
 | `debezium.sink.batch.concurrent-uploads.timeout-minutes`     | `60`                                                          | The maximum time in minutes to wait for all parallel uploads to complete before timing out. This is only effective when `debezium.sink.batch.concurrent-uploads` is greater than 1.                                                                                                                               |
 | `debezium.sink.iceberg.openlineage-enabled`                  | `false`                                                       | Enables OpenLineage metadata logging for Iceberg commits.                                                                                                                                                                                                                                                         |
+| `debezium.sink.iceberg.multi-table-transaction`              | `false`                                                       | Commits all destination Iceberg tables modified in a batch atomically in a single catalog transaction. Requires an Iceberg REST catalog that supports multi-table transactions. See [Multi-Table Batch Transactions](#multi-table-batch-transactions).                                                            |
 | `debezium.sink.iceberg.{iceberg.prop.name}`                  |                                                               | [Iceberg config](https://iceberg.apache.org/docs/latest/configuration/) These Iceberg settings are passed to Iceberg without the `debezium.sink.iceberg.` prefix.                                                                                                                                                 |
 | `debezium.source.offset.storage`                             | `io.debezium.server.iceberg.offset.IcebergOffsetBackingStore` | The name of the Java class that is responsible for persistence of connector offsets. see [debezium doc](https://debezium.io/documentation/reference/stable/development/engine.html#advanced-consuming). Set to `io.debezium.server.iceberg.offset.IcebergOffsetBackingStore` to use Iceberg table                 |
 | `debezium.source.offset.storage.iceberg.table-name`          | `_debezium_offset_storage`                                    | Destination Iceberg table name to store connector offset information.                                                                                                                                                                                                                                             |
@@ -230,6 +231,28 @@ Values are written as ISO WKB: PostGIS EWKB is converted by rewriting the geomet
 * **Bounds (Iceberg 1.12)** are used to skip data files, they don't change values:
   * only X/Y bounds are written, Z/M are not.
   * `geography` columns have no bounds.
+
+## Multi-Table Batch Transactions
+
+By default, the consumer commits each destination Iceberg table independently. If a batch updates multiple tables and fails mid-batch, earlier tables are already committed while the Debezium offset is not—leading to partial cross-table state or duplicate rows on replay in append mode.
+
+Enabling `debezium.sink.iceberg.multi-table-transaction=true` commits all destination tables modified in a batch atomically in a single Iceberg REST catalog transaction before Debezium marks the batch offset as processed:
+
+```properties
+debezium.sink.iceberg.multi-table-transaction=true
+# Recommended: flush Debezium offsets after every batch commit to minimize replay duplicates on restart
+debezium.source.offset.commit.policy=io.debezium.engine.spi.OffsetCommitPolicy$AlwaysCommitOffsetPolicy
+# Alternatively (with the default PeriodicCommitOffsetPolicy):
+# debezium.source.offset.flush.interval.ms=0
+```
+
+* **Catalog requirement:** Requires an Iceberg `RESTCatalog` that supports multi-table transactions (the consumer fails fast at startup for non-REST catalogs).
+* **Compatibility:** Works with sequential and parallel uploads (`debezium.sink.batch.concurrent-uploads > 1`), append and `upsert=true` modes, and automatic schema evolution (`allow-field-addition=true`).
+* **New tables:** Tables discovered for the first time in a batch are created empty first, then populated atomically as part of the batch transaction.
+* **Failure cleanup:** If staging or the catalog commit fails with a cleanable error, uncommitted data and manifest files are cleaned up automatically. If the catalog response times out with an unknown commit outcome, files are preserved untouched so they can be reconciled or cleaned up later via Iceberg's `remove_orphan_files` procedure.
+* **Offset persistence:** Debezium persists source offsets separately after the batch returns (at-least-once delivery across crashes immediately after commit). Enable `debezium.sink.iceberg.upsert=true` if you need idempotent replay on restart.
+
+See [ADR-0001](adr/0001-multi-table-transaction.md) for architecture details and failure guarantees.
 
 ## Debezium Offset Storage
 

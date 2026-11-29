@@ -19,6 +19,7 @@ import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.testresources.CatalogNessie;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
+import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import java.util.ArrayList;
@@ -78,7 +79,7 @@ class IcebergTableOperatorIT extends BaseTest {
             .addField("user_name", "Alice")
             .addField("data", "record3_adding_field")
             .build());
-    icebergTableOperator.addToTable(icebergTable, events);
+    icebergTableOperator.addToTable(icebergTable, events, SingleTableTransaction.INSTANCE);
 
     Assertions.assertEquals(3, Lists.newArrayList(getTableDataV2(testTable)).size());
     events.clear();
@@ -91,7 +92,7 @@ class IcebergTableOperatorIT extends BaseTest {
             .addField("preferences", "feature2", "feature2Val2")
             .addField("__op", "u")
             .build());
-    icebergTableOperator.addToTable(icebergTable, events);
+    icebergTableOperator.addToTable(icebergTable, events, SingleTableTransaction.INSTANCE);
     Assertions.assertEquals(4, Lists.newArrayList(getTableDataV2(testTable)).size());
     Assertions.assertTrue(
         Lists.newArrayList(getTableDataV2(testTable)).toString().contains("Alice-Updated"));

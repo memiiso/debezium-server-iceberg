@@ -21,6 +21,7 @@ import io.debezium.DebeziumException;
 import io.debezium.server.iceberg.GlobalConfig;
 import io.debezium.server.iceberg.IcebergConfig;
 import io.debezium.server.iceberg.converter.EventConverter;
+import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
@@ -75,7 +76,9 @@ class IcebergTableOperatorAbortTest {
     doThrow(failure).when(appendFiles).commit();
 
     DebeziumException thrown =
-        assertThrows(DebeziumException.class, () -> operator.addToTable(table, List.of()));
+        assertThrows(
+            DebeziumException.class,
+            () -> operator.addToTable(table, List.of(), SingleTableTransaction.INSTANCE));
 
     assertSame(failure, thrown.getCause());
     // the commit may have succeeded, deleting the files would corrupt the table
@@ -86,7 +89,9 @@ class IcebergTableOperatorAbortTest {
   void testCleanableCommitFailureAbortsWriter() throws IOException {
     doThrow(new CommitFailedException("conflict")).when(appendFiles).commit();
 
-    assertThrows(DebeziumException.class, () -> operator.addToTable(table, List.of()));
+    assertThrows(
+        DebeziumException.class,
+        () -> operator.addToTable(table, List.of(), SingleTableTransaction.INSTANCE));
 
     verify(writer).abort();
   }
@@ -97,7 +102,9 @@ class IcebergTableOperatorAbortTest {
 
     assertThrows(
         DebeziumException.class,
-        () -> operator.addToTable(table, List.of(mock(EventConverter.class))));
+        () ->
+            operator.addToTable(
+                table, List.of(mock(EventConverter.class)), SingleTableTransaction.INSTANCE));
 
     verify(writer).abort();
     verify(table, never()).newAppend();
