@@ -19,16 +19,12 @@ import io.debezium.runtime.CapturingEvents;
 import io.debezium.serde.DebeziumSerdes;
 import io.debezium.server.BaseChangeConsumer;
 import io.debezium.server.api.DebeziumServerConsumer;
-import io.debezium.server.iceberg.batchsizewait.BatchSizeWait;
 import io.debezium.server.iceberg.tableoperator.PartitionedAppendWriter;
 import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.Dependent;
-import jakarta.enterprise.inject.Any;
-import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import java.io.IOException;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -105,8 +101,6 @@ public class IcebergEventsChangeConsumer extends BaseChangeConsumer
 
   @Inject GlobalConfig config;
 
-  @Inject @Any Instance<BatchSizeWait> batchSizeWaitInstances;
-  BatchSizeWait batchSizeWait;
   Catalog icebergCatalog;
   Table eventTable;
 
@@ -139,18 +133,12 @@ public class IcebergEventsChangeConsumer extends BaseChangeConsumer
                   }
                 });
 
-    batchSizeWait =
-        IcebergUtil.selectInstance(batchSizeWaitInstances, config.batch().batchSizeWaitName());
-    batchSizeWait.initizalize();
-
     // configure and set
     valSerde.configure(Collections.emptyMap(), false);
     valDeserializer = valSerde.deserializer();
     // configure and set
     keySerde.configure(Collections.emptyMap(), true);
     keyDeserializer = keySerde.deserializer();
-
-    LOGGER.info("Using {}", batchSizeWait.getClass().getName());
   }
 
   public GenericRecord getIcebergRecord(BatchEvent record, OffsetDateTime batchTime) {
@@ -184,8 +172,6 @@ public class IcebergEventsChangeConsumer extends BaseChangeConsumer
 
   @Override
   public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
-    Instant start = Instant.now();
-
     OffsetDateTime batchTime = OffsetDateTime.now(ZoneOffset.UTC);
     ArrayList<Record> icebergRecords =
         events.records().stream()
@@ -197,8 +183,6 @@ public class IcebergEventsChangeConsumer extends BaseChangeConsumer
       LOGGER.trace("Processed event '{}'", record);
       record.commit();
     }
-    batchSizeWait.waitMs(
-        events.records().size(), (int) Duration.between(start, Instant.now()).toMillis());
   }
 
   private void commitBatch(ArrayList<Record> icebergRecords) {

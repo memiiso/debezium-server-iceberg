@@ -23,7 +23,6 @@ import static org.mockito.Mockito.when;
 
 import io.debezium.runtime.BatchEvent;
 import io.debezium.runtime.CapturingEvents;
-import io.debezium.server.iceberg.batchsizewait.NoBatchSizeWait;
 import io.debezium.server.iceberg.converter.EventConverter;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.mapper.DefaultIcebergTableMapper;
@@ -91,7 +90,6 @@ class IcebergChangeConsumerGroupByTableTest {
     consumer.icebergCatalog = catalog;
     consumer.icebergTableOperator = tableOperator;
     consumer.tableMapper = tableMapper;
-    consumer.batchSizeWait = new NoBatchSizeWait();
     setField(consumer, "numConcurrentUploads", 1);
     setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
     IcebergChangeConsumer.keyValueChangeEventFormat = "json";
