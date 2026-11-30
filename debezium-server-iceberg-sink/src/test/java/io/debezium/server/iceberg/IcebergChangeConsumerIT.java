@@ -17,15 +17,14 @@ import static org.mockito.Mockito.when;
 import com.google.common.collect.Lists;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.server.iceberg.testresources.CatalogNessie;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.quarkus.arc.ClientProxy;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import org.apache.iceberg.catalog.Namespace;
@@ -546,10 +545,10 @@ public class IcebergChangeConsumerIT extends BaseSparkTest {
         consumer.mapDestination("TABLE_NAME"));
   }
 
-  public static class TestProfile implements QuarkusTestProfile {
+  public static class TestProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      Map<String, String> config = new HashMap<>();
+      Map<String, String> config = super.getConfigOverrides();
       config.put("debezium.sink.iceberg.write.format.default", "orc");
       config.put("debezium.sink.iceberg.destination-regexp", "\\d");
       config.put("debezium.source.hstore.handling.mode", "map");

@@ -8,18 +8,16 @@
 
 package io.debezium.server.iceberg;
 
-import static org.apache.spark.sql.functions.col;
-import static org.apache.spark.sql.functions.try_variant_get;
+import static org.apache.spark.sql.functions.*;
 
 import io.debezium.server.iceberg.testresources.CatalogNessie;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.Map;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -165,10 +163,10 @@ public class IcebergChangeConsumerVariantIT extends BaseSparkTest {
             });
   }
 
-  public static class TestProfile implements QuarkusTestProfile {
+  public static class TestProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      Map<String, String> config = new HashMap<>();
+      Map<String, String> config = super.getConfigOverrides();
       config.put("debezium.sink.iceberg.nested-as-variant", "true");
       config.put("debezium.transforms", ",");
       return config;

@@ -13,13 +13,13 @@ import io.debezium.DebeziumException;
 import io.debezium.server.iceberg.converter.EventConverter;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.testresources.CatalogRest;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.debezium.server.iceberg.transaction.MultiTableTransaction;
 import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import java.time.Duration;
 import java.util.List;
@@ -216,14 +216,13 @@ public class IcebergChangeConsumerMultiTableTransactionRestIT extends BaseTest {
     }
   }
 
-  public static class TestProfile implements QuarkusTestProfile {
+  public static class TestProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      return Map.of(
-          "debezium.sink.iceberg.multi-table-transaction",
-          "true",
-          "debezium.source.offset.flush.interval.ms",
-          "0");
+      Map<String, String> config = super.getConfigOverrides();
+      config.put("debezium.sink.iceberg.multi-table-transaction", "true");
+      config.put("debezium.source.offset.flush.interval.ms", "0");
+      return config;
     }
   }
 }

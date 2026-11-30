@@ -9,15 +9,14 @@
 package io.debezium.server.iceberg;
 
 import io.debezium.server.iceberg.testresources.CatalogNessie;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.spark.sql.Dataset;
@@ -79,10 +78,10 @@ public class IcebergChangeConsumerExcludedColumnsIT extends BaseSparkTest {
             });
   }
 
-  public static class TestProfile implements QuarkusTestProfile {
+  public static class TestProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      Map<String, String> config = new HashMap<>();
+      Map<String, String> config = super.getConfigOverrides();
       config.put("debezium.sink.iceberg.excluded-columns", "c_exclude_me,__table,__db");
       return config;
     }

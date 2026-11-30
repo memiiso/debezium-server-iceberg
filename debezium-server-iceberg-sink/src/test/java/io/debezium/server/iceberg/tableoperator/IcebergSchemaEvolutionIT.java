@@ -16,14 +16,13 @@ import com.google.common.collect.Lists;
 import io.debezium.server.iceberg.BaseTest;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.testresources.CatalogNessie;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.debezium.server.iceberg.transaction.SingleTableTransaction;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -167,10 +166,10 @@ class IcebergSchemaEvolutionIT extends BaseTest {
    * A Quarkus test profile that configures the Debezium source to use 'connect' time precision,
    * which is crucial for this test's scenario.
    */
-  public static class LegacyTimePrecisionProfile implements QuarkusTestProfile {
+  public static class LegacyTimePrecisionProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      Map<String, String> config = new HashMap<>();
+      Map<String, String> config = super.getConfigOverrides();
       config.put("debezium.source.time.precision.mode", "connect");
       return config;
     }
