@@ -494,6 +494,12 @@
                 </executions>
                 <configuration>
                     <enableAssertions>true</enableAssertions>
+                    <!--
+                      Use a fresh JVM for every IT class instead of a single shared fork.
+                      Quarkus memory consumption may grow with number of test profiles, see e.g. https://github.com/quarkusio/quarkus/issues/57146
+                    -->
+                    <forkCount>1</forkCount>
+                    <reuseForks>false</reuseForks>
                     <argLine>${test.jvm.args} -DHADOOP_USER_NAME=testuser</argLine>
                     <systemPropertyVariables>
                         <test.type>IT</test.type>
