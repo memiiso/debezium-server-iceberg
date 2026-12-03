@@ -34,7 +34,6 @@ import io.debezium.DebeziumException;
 import io.debezium.openlineage.DebeziumOpenLineageEmitter;
 import io.debezium.runtime.BatchEvent;
 import io.debezium.runtime.CapturingEvents;
-import io.debezium.server.iceberg.batchsizewait.NoBatchSizeWait;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.deduplication.RetainLastBatchDeduplicator;
 import io.debezium.server.iceberg.mapper.DefaultIcebergTableMapper;
@@ -164,7 +163,6 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     consumer.icebergCatalog = restCatalog;
     consumer.icebergTableOperator = tableOperator;
     consumer.tableMapper = mapper;
-    consumer.batchSizeWait = new NoBatchSizeWait();
     setField(consumer, "numConcurrentUploads", 1);
     setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
     IcebergChangeConsumer.keyValueChangeEventFormat = "json";

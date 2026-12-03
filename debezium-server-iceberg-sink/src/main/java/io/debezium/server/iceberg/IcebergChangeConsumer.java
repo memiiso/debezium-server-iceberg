@@ -12,7 +12,6 @@ import io.debezium.DebeziumException;
 import io.debezium.runtime.BatchEvent;
 import io.debezium.runtime.CapturingEvents;
 import io.debezium.server.api.DebeziumServerConsumer;
-import io.debezium.server.iceberg.batchsizewait.BatchSizeWait;
 import io.debezium.server.iceberg.converter.EventConverter;
 import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.converter.StructEventConverter;
@@ -33,7 +32,6 @@ import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -79,8 +77,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   protected Threads.Timer logTimer = Threads.timer(clock, LOG_INTERVAL);
   protected static String keyValueChangeEventFormat;
 
-  @Inject @Any Instance<BatchSizeWait> batchSizeWaitInstances;
-  BatchSizeWait batchSizeWait;
   Catalog icebergCatalog;
   @Inject IcebergTableOperator icebergTableOperator;
   @Inject GlobalConfig config;
@@ -118,9 +114,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
           "Multi-table transaction enabled; ensure Debezium synchronous offset commits are configured "
               + "(e.g., AlwaysCommitOffsetPolicy or offset.flush.interval.ms=0) to minimize replay duplicates on restart.");
     }
-    batchSizeWait =
-        IcebergUtil.selectInstance(batchSizeWaitInstances, config.batch().batchSizeWaitName());
-    batchSizeWait.initizalize();
     tableMapper = IcebergUtil.selectInstance(tableMappers, config.iceberg().tableMapper());
 
     this.numConcurrentUploads = config.batch().concurrentUploads();
@@ -151,8 +144,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
 
   @Override
   public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
-    Instant start = Instant.now();
-
     final boolean skipHeartbeats = config.debezium().topicHeartbeatSkipConsuming();
     final Map<String, TableIdentifier> destinationCache = new HashMap<>();
 
@@ -196,10 +187,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
       record.commit();
     }
     this.logConsumerProgress(events.records().size());
-
-    // waiting to group events as batches
-    batchSizeWait.waitMs(
-        events.records().size(), (int) Duration.between(start, Instant.now()).toMillis());
   }
 
   protected BatchTransaction openTransaction() {
