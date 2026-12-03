@@ -10,10 +10,12 @@ package io.debezium.server.iceberg;
 
 import com.google.common.collect.Lists;
 import io.debezium.server.iceberg.testresources.CatalogRest;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
+import io.quarkus.test.junit.TestProfile;
 import java.time.Duration;
 import java.util.List;
 import org.apache.iceberg.catalog.Namespace;
@@ -37,6 +39,7 @@ import org.junit.jupiter.api.condition.JRE;
 @QuarkusTestResource(value = CatalogRest.class, restrictToAnnotatedClass = true)
 @QuarkusTestResource(value = S3Minio.class, restrictToAnnotatedClass = true)
 @QuarkusTestResource(value = SourcePostgresqlDB.class, restrictToAnnotatedClass = true)
+@TestProfile(PostgresTestProfile.class)
 @DisabledIfEnvironmentVariable(named = "GITHUB_ACTIONS", matches = "true")
 public class IcebergChangeConsumerRestCatalogIT extends BaseTest {
 

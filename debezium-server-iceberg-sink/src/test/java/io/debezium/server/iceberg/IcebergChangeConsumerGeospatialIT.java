@@ -14,11 +14,11 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.debezium.server.iceberg.testresources.CatalogNessie;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import java.nio.ByteBuffer;
 import java.sql.Connection;
@@ -211,10 +211,12 @@ public class IcebergChangeConsumerGeospatialIT extends BaseTest {
         : HexFormat.of().formatHex(ByteBuffers.toByteArray((ByteBuffer) value));
   }
 
-  public static class TestProfile implements QuarkusTestProfile {
+  public static class TestProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      return Map.of("debezium.sink.iceberg.geospatial-types-enabled", "true");
+      Map<String, String> config = super.getConfigOverrides();
+      config.put("debezium.sink.iceberg.geospatial-types-enabled", "true");
+      return config;
     }
   }
 }

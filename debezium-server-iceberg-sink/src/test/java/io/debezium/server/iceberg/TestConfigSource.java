@@ -27,13 +27,12 @@ public class TestConfigSource implements ConfigSource {
   protected Map<String, String> config = new HashMap<>();
 
   public TestConfigSource() {
-    config.put("quarkus.profile", "postgresql");
+    // Tests should specify their own connector via @TestProfile annotatio
+    config.put("quarkus.profile", "no-db-source");
     // common sink conf
     config.put("debezium.sink.type", "iceberg");
     config.put("debezium.sink.iceberg.upsert", "false");
     config.put("debezium.sink.iceberg.upsert-keep-deletes", "true");
-    config.put(
-        "debezium.source.connector.class", "io.debezium.connector.postgresql.PostgresConnector");
     // test values to keep debezium starting without error on missing config values
     config.put("debezium.source.database.dbname", "testing-without-source-db");
     config.put("debezium.source.database.user", "testing-without-source-db-user");
