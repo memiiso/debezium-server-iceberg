@@ -14,14 +14,12 @@ import io.debezium.server.iceberg.TestConfigSource;
 import io.quarkus.test.common.QuarkusTestResourceLifecycleManager;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
 
-/**
- * Apache Polaris REST catalog, storing the tables in the {@link S3Minio} bucket. Must be started
- * after {@link S3Minio}.
- */
+/** Apache Polaris REST catalog storing tables in an {@link S3Minio} bucket. */
 public class CatalogPolaris implements QuarkusTestResourceLifecycleManager {
   public static final String POLARIS_IMAGE = "apache/polaris:1.8.0";
   public static final String CATALOG = "polaris_catalog";
@@ -29,6 +27,7 @@ public class CatalogPolaris implements QuarkusTestResourceLifecycleManager {
   private static final int PORT = 8181;
   private static final int MANAGEMENT_PORT = 8182;
 
+  private final S3Minio s3Minio = new S3Minio();
   private final GenericContainer<?> polaris =
       new GenericContainer<>(DockerImageName.parse(POLARIS_IMAGE))
           .withExposedPorts(PORT, MANAGEMENT_PORT)
@@ -44,13 +43,19 @@ public class CatalogPolaris implements QuarkusTestResourceLifecycleManager {
 
   @Override
   public Map<String, String> start() {
-    String s3Url = S3Minio.getS3UrlFromContainers();
+    Map<String, String> config = new ConcurrentHashMap<>(s3Minio.start());
+    int minioPort = S3Minio.container.getMappedPort(9000);
+    Testcontainers.exposeHostPorts(minioPort);
+    String internalS3Url =
+        String.format("http://%s:%s", GenericContainer.INTERNAL_HOST_HOSTNAME, minioPort);
+    String externalS3Url = S3Minio.container.getS3URL();
+
     polaris.start();
     String url = String.format("http://%s:%s", polaris.getHost(), polaris.getMappedPort(PORT));
     String token = token(url);
 
     String location = "s3://" + TestConfigSource.S3_BUCKET_NAME + "/polaris";
-    CatalogSetup.postJson(
+    TestUtil.httpPostJson(
         url + "/api/management/v1/catalogs",
         """
         {
@@ -71,16 +76,21 @@ public class CatalogPolaris implements QuarkusTestResourceLifecycleManager {
           }
         }
         """
-            .formatted(CATALOG, location, location, s3Url, s3Url, TestConfigSource.S3_REGION),
+            .formatted(
+                CATALOG,
+                location,
+                location,
+                externalS3Url,
+                internalS3Url,
+                TestConfigSource.S3_REGION),
         token);
-    CatalogSetup.send(
+    TestUtil.httpSend(
         "PUT",
         url + "/api/management/v1/catalogs/" + CATALOG + "/catalog-roles/catalog_admin/grants",
         "application/json",
         "{\"type\":\"catalog\", \"privilege\":\"CATALOG_MANAGE_CONTENT\"}",
         token);
 
-    Map<String, String> config = new ConcurrentHashMap<>();
     config.put("debezium.sink.iceberg.type", "rest");
     config.put("debezium.sink.iceberg.uri", url + "/api/catalog");
     config.put("debezium.sink.iceberg.oauth2-server-uri", url + "/api/catalog/v1/oauth/tokens");
@@ -93,7 +103,7 @@ public class CatalogPolaris implements QuarkusTestResourceLifecycleManager {
   private static String token(String url) {
     String[] credential = CREDENTIAL.split(":");
     String response =
-        CatalogSetup.send(
+        TestUtil.httpSend(
             "POST",
             url + "/api/catalog/v1/oauth/tokens",
             "application/x-www-form-urlencoded",
@@ -111,13 +121,8 @@ public class CatalogPolaris implements QuarkusTestResourceLifecycleManager {
   }
 
   @Override
-  public int order() {
-    // the catalog is created in the S3Minio bucket
-    return 1;
-  }
-
-  @Override
   public void stop() {
     polaris.stop();
+    s3Minio.stop();
   }
 }

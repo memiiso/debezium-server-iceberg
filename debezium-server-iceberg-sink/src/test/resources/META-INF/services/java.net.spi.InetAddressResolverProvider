@@ -1,1 +1,1 @@
-io.debezium.server.iceberg.testresources.TestcontainersHostResolverProvider
+io.debezium.server.iceberg.testresources.CatalogLakekeeper$HostResolverProvider
