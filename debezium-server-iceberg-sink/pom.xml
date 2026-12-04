@@ -22,9 +22,11 @@
 
     <properties>
         <!-- JVM arguments shared by surefire (unit tests) and failsafe (integration tests) -->
+        <!-- ForkJoinPool common parallelism must not be 0: Hadoop runs a parallel stream when it closes
+             a local file stream, which then never completes and hangs the table reads -->
         <test.jvm.args>
             @{argLine}
-            -Djava.util.concurrent.ForkJoinPool.common.parallelism=0
+            -Djava.util.concurrent.ForkJoinPool.common.parallelism=2
             -XX:+EnableDynamicAgentLoading
             --enable-native-access=ALL-UNNAMED
             ${jdk.security.manager.arg}
