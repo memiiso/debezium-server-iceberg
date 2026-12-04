@@ -12,6 +12,11 @@ import io.debezium.embedded.EmbeddedEngineChangeEvent;
 import io.debezium.engine.DebeziumEngine;
 import io.debezium.runtime.BatchEvent;
 import io.debezium.runtime.CapturingEvents;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.SecureRandom;
 import java.util.List;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -19,6 +24,36 @@ import org.apache.kafka.connect.source.SourceRecord;
 public class TestUtil {
   static final String AB = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   static final SecureRandom rnd = new SecureRandom();
+  private static final HttpClient HTTP_CLIENT = HttpClient.newHttpClient();
+
+  public static String httpPostJson(String url, String body, String bearerToken) {
+    return httpSend("POST", url, "application/json", body, bearerToken);
+  }
+
+  public static String httpSend(
+      String method, String url, String contentType, String body, String bearerToken) {
+    HttpRequest.Builder request =
+        HttpRequest.newBuilder(URI.create(url))
+            .header("Content-Type", contentType)
+            .method(method, HttpRequest.BodyPublishers.ofString(body));
+    if (bearerToken != null) {
+      request.header("Authorization", "Bearer " + bearerToken);
+    }
+    try {
+      HttpResponse<String> response =
+          HTTP_CLIENT.send(request.build(), HttpResponse.BodyHandlers.ofString());
+      if (response.statusCode() / 100 != 2) {
+        throw new IllegalStateException(
+            method + " " + url + " failed: " + response.statusCode() + " " + response.body());
+      }
+      return response.body();
+    } catch (IOException e) {
+      throw new IllegalStateException(method + " " + url + " failed", e);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(method + " " + url + " interrupted", e);
+    }
+  }
 
   public static BatchEvent toBatchEvent(EmbeddedEngineChangeEvent event) {
     return new BatchEvent() {
