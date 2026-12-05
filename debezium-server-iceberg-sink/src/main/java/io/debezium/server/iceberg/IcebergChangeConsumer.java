@@ -56,6 +56,7 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.relocated.com.google.common.base.Throwables;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -92,15 +93,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   // waits up to 40 s by default (internal.task.management.timeout.ms) for the batch before it saves
   // the final offsets.
   static final Duration MAX_BATCH_WAIT_AFTER_INTERRUPT = Duration.ofSeconds(30);
-  // Writes the batches. The engine interrupts the polling thread on stop, and a batch written on it
-  // could be aborted after some of its tables are committed.
-  ExecutorService batchExecutor =
-      Executors.newCachedThreadPool(
-          runnable -> {
-            Thread thread = new Thread(runnable, "debezium-iceberg-batch");
-            thread.setDaemon(true);
-            return thread;
-          });
   private Semaphore concurrencyLimiter;
 
   @PostConstruct
@@ -146,7 +138,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
     try {
       LOGGER.info("Shutting down executor service.");
       executor.shutdown();
-      batchExecutor.shutdown();
       if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
         LOGGER.warn("Executor service did not terminate in 30 seconds. Forcing shutdown.");
         executor.shutdownNow();
@@ -189,9 +180,11 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
     // consume list of events for each destination table
     boolean interrupted = false;
     if (!result.isEmpty()) {
+      // The engine interrupts this thread on stop: write the batch on another thread, so it isn't
+      // aborted after some of its tables are committed.
       Map<String, String> loggingContext = MDC.getCopyOfContextMap();
       Future<?> batch =
-          batchExecutor.submit(
+          executor.submit(
               () -> {
                 if (loggingContext != null) {
                   MDC.setContextMap(loggingContext);
@@ -260,12 +253,7 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
         if (interrupted) {
           Thread.currentThread().interrupt();
         }
-        if (e.getCause() instanceof RuntimeException runtimeException) {
-          throw runtimeException;
-        }
-        if (e.getCause() instanceof Error error) {
-          throw error;
-        }
+        Throwables.throwIfUnchecked(e.getCause());
         throw new DebeziumException("Failed to write the batch", e.getCause());
       }
     }

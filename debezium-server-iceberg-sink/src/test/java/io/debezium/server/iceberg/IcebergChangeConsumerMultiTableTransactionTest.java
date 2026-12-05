@@ -55,9 +55,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
-import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -84,6 +82,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.WriteResult;
+import org.apache.iceberg.relocated.com.google.common.util.concurrent.MoreExecutors;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.types.Types;
 import org.apache.kafka.connect.data.SchemaBuilder;
@@ -167,7 +166,7 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     consumer.tableMapper = mapper;
     // Mockito static mocks only apply to the thread creating them, and a test interrupts the thread
     // committing the batch: write the batches on the calling thread
-    consumer.batchExecutor = new CallingThreadExecutor();
+    consumer.executor = MoreExecutors.newDirectExecutorService();
     setField(consumer, "numConcurrentUploads", 1);
     setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
     IcebergChangeConsumer.keyValueChangeEventFormat = "json";
@@ -784,42 +783,6 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     lenient().when(batchEvent.destination()).thenReturn(destination);
     lenient().when(batchEvent.record()).thenReturn(sourceRecord);
     return batchEvent;
-  }
-
-  /** Runs the tasks on the calling thread. */
-  private static final class CallingThreadExecutor extends AbstractExecutorService {
-    private volatile boolean shutdown;
-
-    @Override
-    public void execute(Runnable command) {
-      command.run();
-    }
-
-    @Override
-    public void shutdown() {
-      shutdown = true;
-    }
-
-    @Override
-    public List<Runnable> shutdownNow() {
-      shutdown = true;
-      return List.of();
-    }
-
-    @Override
-    public boolean isShutdown() {
-      return shutdown;
-    }
-
-    @Override
-    public boolean isTerminated() {
-      return shutdown;
-    }
-
-    @Override
-    public boolean awaitTermination(long timeout, TimeUnit unit) {
-      return true;
-    }
   }
 
   private static void setField(Object target, String fieldName, Object value) throws Exception {
