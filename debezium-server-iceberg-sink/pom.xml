@@ -496,6 +496,10 @@
                 </executions>
                 <configuration>
                     <enableAssertions>true</enableAssertions>
+                    <!-- one JVM per test class: Quarkus builds the application of every test class found in
+                         the JVM at JUnit discovery and keeps them until the end of the run
+                         (quarkusio/quarkus#57146), all the classes in one JVM run out of heap -->
+                    <reuseForks>false</reuseForks>
                     <argLine>${test.jvm.args}</argLine>
                     <systemPropertyVariables>
                         <test.type>IT</test.type>
