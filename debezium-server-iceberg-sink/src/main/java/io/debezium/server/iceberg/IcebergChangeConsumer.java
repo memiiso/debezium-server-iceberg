@@ -46,7 +46,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
@@ -57,6 +56,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.relocated.com.google.common.base.Throwables;
+import org.apache.iceberg.relocated.com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -89,10 +89,6 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   private int numConcurrentUploads;
   private int concurrentUploadsTimeoutMinutes;
   ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
-  // Time to keep writing a batch after the engine interrupted it, which it does on stop. Debezium
-  // waits up to 40 s by default (internal.task.management.timeout.ms) for the batch before it saves
-  // the final offsets.
-  static final Duration MAX_BATCH_WAIT_AFTER_INTERRUPT = Duration.ofSeconds(30);
   private Semaphore concurrencyLimiter;
 
   @PostConstruct
@@ -178,10 +174,9 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                     Collectors.toList()));
 
     // consume list of events for each destination table
-    boolean interrupted = false;
     if (!result.isEmpty()) {
-      // The engine interrupts this thread on stop: write the batch on another thread, so it isn't
-      // aborted after some of its tables are committed.
+      // The engine interrupts this thread on stop: write the batch on another thread and wait
+      // through the interrupt, so it isn't aborted after some of its tables are committed.
       Map<String, String> loggingContext = MDC.getCopyOfContextMap();
       Future<?> batch =
           executor.submit(
@@ -201,62 +196,20 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                 }
                 return null;
               });
-      interrupted = awaitBatch(batch, MAX_BATCH_WAIT_AFTER_INTERRUPT);
+      try {
+        // restores the interrupt flag when done, so the engine keeps stopping
+        Uninterruptibles.getUninterruptibly(batch);
+      } catch (ExecutionException e) {
+        Throwables.throwIfUnchecked(e.getCause());
+        throw new DebeziumException("Failed to write the batch", e.getCause());
+      }
     }
 
     for (BatchEvent record : events.records()) {
       LOGGER.trace("Processed event '{}'", record);
       record.commit();
     }
-    if (interrupted) {
-      // the records are marked processed, so the engine saves them with its final offsets
-      Thread.currentThread().interrupt();
-    }
     this.logConsumerProgress(events.records().size());
-  }
-
-  /**
-   * Waits for a batch to be written. On stop, the engine interrupts this thread but saves the final
-   * offsets only once it returns: when interrupted, this keeps waiting up to {@code
-   * maxWaitAfterInterrupt}, so the batch isn't left committed to some tables only and sent again in
-   * full after the restart.
-   *
-   * @return whether this thread was interrupted, its interrupt status is then cleared
-   * @throws InterruptedException when the batch isn't written within {@code maxWaitAfterInterrupt}
-   *     after the interrupt, the batch is then cancelled
-   */
-  static boolean awaitBatch(Future<?> batch, Duration maxWaitAfterInterrupt)
-      throws InterruptedException {
-    boolean interrupted = false;
-    long deadline = 0;
-    while (true) {
-      try {
-        if (interrupted) {
-          batch.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-        } else {
-          batch.get();
-        }
-        return interrupted;
-      } catch (InterruptedException e) {
-        if (!interrupted) {
-          interrupted = true;
-          deadline = System.nanoTime() + maxWaitAfterInterrupt.toNanos();
-          LOGGER.info(
-              "Interrupted while writing a batch, waiting up to {} for it to finish.",
-              maxWaitAfterInterrupt);
-        }
-      } catch (TimeoutException e) {
-        batch.cancel(true);
-        throw new InterruptedException(
-            "Batch not written within " + maxWaitAfterInterrupt + " after the interrupt");
-      } catch (ExecutionException e) {
-        if (interrupted) {
-          Thread.currentThread().interrupt();
-        }
-        Throwables.throwIfUnchecked(e.getCause());
-        throw new DebeziumException("Failed to write the batch", e.getCause());
-      }
-    }
   }
 
   protected BatchTransaction openTransaction() {

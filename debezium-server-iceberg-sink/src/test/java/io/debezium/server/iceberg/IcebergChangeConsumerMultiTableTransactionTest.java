@@ -56,9 +56,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -231,6 +235,54 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     verify(c2, times(1)).commit();
     verify(o2, times(1)).commit();
     verify(p1, times(1)).commit();
+  }
+
+  /** On stop, the engine interrupts the polling thread: the batch must be written anyway. */
+  @Test
+  void testWritesBatchWhenPollingThreadIsInterrupted() throws Exception {
+    consumer.executor = Executors.newVirtualThreadPerTaskExecutor();
+    CountDownLatch committing = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    // like a real catalog or S3 call, the commit fails if its thread is interrupted
+    restCatalog.onCommitAttempt =
+        () -> {
+          committing.countDown();
+          try {
+            release.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("commit interrupted", e);
+          }
+        };
+    BatchEvent customer = createBatchEvent("inventory.customers", 1, "Alice", 100L);
+    BatchEvent order = createBatchEvent("inventory.orders", 10, "Order-10", 101L);
+    CompletableFuture<Boolean> interruptedAfterHandle = new CompletableFuture<>();
+    Thread pollingThread =
+        new Thread(
+            () -> {
+              try {
+                consumer.handle(createCapturingEvents(List.of(customer, order)));
+                interruptedAfterHandle.complete(Thread.currentThread().isInterrupted());
+              } catch (Throwable e) {
+                interruptedAfterHandle.completeExceptionally(e);
+              }
+            });
+    pollingThread.start();
+    assertTrue(committing.await(30, TimeUnit.SECONDS));
+    pollingThread.interrupt();
+
+    assertThrows(
+        TimeoutException.class,
+        () -> interruptedAfterHandle.get(500, TimeUnit.MILLISECONDS),
+        "handle() should keep waiting for the batch after the interrupt");
+    release.countDown();
+    assertTrue(
+        interruptedAfterHandle.get(30, TimeUnit.SECONDS), "interrupt status should be restored");
+    assertEquals(1, restCatalog.committedBatches.size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_customers")).size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_orders")).size());
+    verify(customer, times(1)).commit();
+    verify(order, times(1)).commit();
   }
 
   @ParameterizedTest
