@@ -9,6 +9,7 @@
 package io.debezium.server.iceberg.transaction;
 
 import io.debezium.DebeziumException;
+import io.debezium.server.iceberg.IcebergCommitPool;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -297,12 +298,12 @@ public class MultiTableTransaction implements BatchTransaction {
     }
 
     if (changes.addedDeleteFiles().iterator().hasNext()) {
-      RowDelta rowDelta = rebased.newRowDelta();
+      RowDelta rowDelta = IcebergCommitPool.apply(rebased.newRowDelta());
       changes.addedDataFiles().forEach(rowDelta::addRows);
       changes.addedDeleteFiles().forEach(rowDelta::addDeletes);
       rowDelta.commit();
     } else {
-      AppendFiles append = rebased.newAppend();
+      AppendFiles append = IcebergCommitPool.apply(rebased.newAppend());
       changes.addedDataFiles().forEach(append::appendFile);
       append.commit();
     }

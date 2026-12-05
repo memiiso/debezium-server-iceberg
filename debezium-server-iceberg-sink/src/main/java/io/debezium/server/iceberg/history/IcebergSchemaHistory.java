@@ -23,6 +23,7 @@ import io.debezium.relational.history.HistoryRecordComparator;
 import io.debezium.relational.history.SchemaHistory;
 import io.debezium.relational.history.SchemaHistoryException;
 import io.debezium.relational.history.SchemaHistoryListener;
+import io.debezium.server.iceberg.IcebergCommitPool;
 import io.debezium.server.iceberg.IcebergUtil;
 import io.debezium.server.iceberg.tableoperator.UnpartitionedAppendWriter;
 import io.debezium.util.FunctionalReadWriteLock;
@@ -165,7 +166,7 @@ public final class IcebergSchemaHistory extends AbstractSchemaHistory {
               writer.close();
               WriteResult files = writer.complete();
 
-              AppendFiles append = historyTable.newAppend();
+              AppendFiles append = IcebergCommitPool.apply(historyTable.newAppend());
               Arrays.stream(files.dataFiles()).forEach(append::appendFile);
               append.commit();
               LOG.trace("Successfully saved history data to Iceberg table");
