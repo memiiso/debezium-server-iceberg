@@ -12,11 +12,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.Lists;
 import io.debezium.server.iceberg.testresources.CatalogRest;
+import io.debezium.server.iceberg.testresources.PostgresTestProfile;
 import io.debezium.server.iceberg.testresources.S3Minio;
 import io.debezium.server.iceberg.testresources.SourcePostgresqlDB;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
-import io.quarkus.test.junit.QuarkusTestProfile;
 import io.quarkus.test.junit.TestProfile;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -92,14 +92,13 @@ public class IcebergChangeConsumerAtomicOffsetCommitRestIT extends BaseTest {
     }
   }
 
-  public static class TestProfile implements QuarkusTestProfile {
+  public static class TestProfile extends PostgresTestProfile {
     @Override
     public Map<String, String> getConfigOverrides() {
-      return Map.of(
-          "debezium.sink.iceberg.atomic-offset-commit",
-          "true",
-          "debezium.source.offset.flush.interval.ms",
-          "3600000");
+      Map<String, String> config = super.getConfigOverrides();
+      config.put("debezium.sink.iceberg.atomic-offset-commit", "true");
+      config.put("debezium.source.offset.flush.interval.ms", "3600000");
+      return config;
     }
   }
 }
