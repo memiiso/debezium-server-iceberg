@@ -32,7 +32,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [ 'java', 'python' ]
+        include:
+          - language: java
+            build-mode: manual
+          - language: python
+            build-mode: none
         # CodeQL supports [ 'cpp', 'csharp', 'go', 'java', 'javascript', 'python', 'ruby' ]
         # Learn more about CodeQL language support at https://aka.ms/codeql-docs/language-support
 
@@ -40,17 +44,26 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
     - name: Set up JDK
+      if: matrix.language == 'java'
       uses: actions/setup-java@v6
       with:
         distribution: 'temurin'
         java-version: 21
-        cache: 'maven'
+    # Read-only: the Maven cache is saved by the Build Java Project workflow (build.yml)
+    - name: Restore Maven Repository
+      if: matrix.language == 'java'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.m2/repository
+        key: maven-${{ hashFiles('**/pom.xml') }}
+        restore-keys: maven-
 
     # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
       uses: github/codeql-action/init@v4
       with:
         languages: ${{ matrix.language }}
+        build-mode: ${{ matrix.build-mode }}
         # If you wish to specify custom queries, you can do so here or in a config file.
         # By default, queries listed here will override any specified in a config file.
         # Prefix the list here with "+" to use these queries and those in the config file.
@@ -59,20 +72,11 @@ jobs:
         # queries: security-extended,security-and-quality
 
         
-    # Autobuild attempts to build any compiled languages  (C/C++, C#, or Java).
-    # If this step fails, then you should remove it and run the build manually (see below)
-    - name: Autobuild
-      uses: github/codeql-action/autobuild@v4
-
-    # ℹ️ Command-line programs to run using the OS shell.
-    # 📚 See https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsrun
-
-    #   If the Autobuild fails above, remove it and uncomment the following three lines. 
-    #   modify them (or add more) to build your code if your project, please refer to the EXAMPLE below for guidance.
-
-    # - run: |
-    #   echo "Run, Build Application using script"
-    #   ./location_of_script_within_repo/buildscript.sh
+    # Build manually instead of with autobuild: autobuild downloads its own Maven through Maven Central on every
+    # run, and that download can't come from the cache.
+    - name: Build with Maven
+      if: matrix.build-mode == 'manual'
+      run: mvn -B --no-transfer-progress clean package --file pom.xml -DskipTests -Dspotless.check.skip=true
 
     - name: Perform CodeQL Analysis
       uses: github/codeql-action/analyze@v4

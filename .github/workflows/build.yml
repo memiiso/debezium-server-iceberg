@@ -32,7 +32,12 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: 21
-          cache: 'maven'
+      - name: Restore Maven Repository
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: maven-
       - name: Check Code Formatting
         run: mvn spotless:check
 
@@ -57,6 +62,21 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: 21
-          cache: 'maven'
+      - name: Restore Maven Repository
+        id: maven-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ hashFiles('**/pom.xml') }}
+          # On a pom change, start from the previous repository and download only the difference
+          restore-keys: maven-
       - name: Build with Maven (${{ matrix.format.name }})
         run: mvn -B --no-transfer-progress verify --file pom.xml -Dsurefire.skipAfterFailureCount=1 -Dspotless.check.skip=true
+      - name: Save Maven Repository
+        # The only job that saves the Maven cache: it resolves the full dependency tree. Other jobs only restore it,
+        # so a job that downloads less can't claim the key first. Saved after a test failure too.
+        if: ${{ !cancelled() && matrix.format.key == 'json' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
