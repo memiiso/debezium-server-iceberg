@@ -193,13 +193,13 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
     }
 
     LOG.warn("Loaded file offset, saving it to iceberg offset storage");
-    save();
+    save(data);
   }
 
-  protected void save() {
+  protected void save(Map<String, String> offsets) {
     LOG.debug("Saving offset data to iceberg table...");
     try {
-      String dataJson = mapper.writeValueAsString(data);
+      String dataJson = mapper.writeValueAsString(offsets);
       LOG.debug("Saving offset data {}", dataJson);
       OffsetDateTime currentTs = OffsetDateTime.now(ZoneOffset.UTC);
 
@@ -268,13 +268,17 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
     return executor.submit(
         () -> {
           try {
+            // get() serves only saved offsets: on stop, Debezium acknowledges what it reads to the
+            // source (e.g. flushes the Postgres replication slot), which must not get ahead of them
+            Map<String, String> updated = new HashMap<>(data);
             for (Map.Entry<ByteBuffer, ByteBuffer> entry : values.entrySet()) {
               if (entry.getKey() == null) {
                 continue;
               }
-              data.put(fromByteBuffer(entry.getKey()), fromByteBuffer(entry.getValue()));
+              updated.put(fromByteBuffer(entry.getKey()), fromByteBuffer(entry.getValue()));
             }
-            save();
+            save(updated);
+            data = updated;
             if (callback != null) {
               callback.onCompletion(null, null);
             }
