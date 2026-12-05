@@ -27,13 +27,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -49,7 +47,6 @@ import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.util.Pair;
-import org.apache.iceberg.util.ThreadPools;
 import org.eclipse.microprofile.config.Config;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,13 +60,6 @@ public class IcebergUtil {
       DateTimeFormatter.ofPattern("yyyyMMdd").withZone(ZoneOffset.UTC);
   private static final Pattern TRANSFORM_REGEX = Pattern.compile("(\\w+)\\((.+)\\)");
   private static final Splitter DOT_SPLITTER = Splitter.on('.');
-
-  // Iceberg commits run by default on ThreadPools.getWorkerPool(), which a JVM shutdown hook shuts
-  // down while Debezium is still committing its last batch and offsets. This pool has no such hook,
-  // and its daemon threads do not prevent the JVM from exiting.
-  private static final ExecutorService COMMIT_POOL =
-      ThreadPools.newFixedThreadPool(
-          "debezium-iceberg-commit-pool", ThreadPools.WORKER_THREAD_POOL_SIZE);
 
   public static Map<String, String> getConfigSubset(Config config, String prefix) {
     final Map<String, String> ret = new HashMap<>();
@@ -160,16 +150,6 @@ public class IcebergUtil {
         .withSortOrder(sortOrder)
         .withPartitionSpec(partitionSpec)
         .create();
-  }
-
-  /**
-   * Makes {@code update} commit on a thread pool which stays usable during JVM shutdown. Must be
-   * applied to every snapshot producing update, otherwise commits fail on graceful shutdown.
-   */
-  public static <T extends SnapshotUpdate<T>> T useCommitPool(T update) {
-    update.scanManifestsWith(COMMIT_POOL);
-    update.writeManifestsWith(COMMIT_POOL, ThreadPools.WORKER_THREAD_POOL_SIZE);
-    return update;
   }
 
   public static Optional<Table> loadIcebergTable(Catalog icebergCatalog, TableIdentifier tableId) {

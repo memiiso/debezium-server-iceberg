@@ -16,6 +16,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
+import io.debezium.server.iceberg.IcebergCommitPool;
 import io.debezium.server.iceberg.IcebergUtil;
 import io.debezium.server.iceberg.tableoperator.UnpartitionedAppendWriter;
 import io.debezium.util.Strings;
@@ -221,7 +222,7 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
         writer.close();
         WriteResult files = writer.complete();
 
-        OverwriteFiles overwrite = IcebergUtil.useCommitPool(offsetTable.newOverwrite());
+        OverwriteFiles overwrite = IcebergCommitPool.apply(offsetTable.newOverwrite());
         overwrite.overwriteByRowFilter(Expressions.alwaysTrue());
         Arrays.stream(files.dataFiles()).forEach(overwrite::addFile);
         overwrite.commit();

@@ -15,7 +15,7 @@ import io.debezium.openlineage.ConnectorContext;
 import io.debezium.openlineage.DebeziumOpenLineageEmitter;
 import io.debezium.openlineage.dataset.DatasetMetadata;
 import io.debezium.server.iceberg.GlobalConfig;
-import io.debezium.server.iceberg.IcebergUtil;
+import io.debezium.server.iceberg.IcebergCommitPool;
 import io.debezium.server.iceberg.converter.EventConverter;
 import io.debezium.server.iceberg.converter.SchemaConverter;
 import io.debezium.server.iceberg.deduplication.BatchDeduplicator;
@@ -208,12 +208,12 @@ public class IcebergTableOperator {
 
       files = writer.complete();
       if (files.deleteFiles().length > 0) {
-        RowDelta newRowDelta = IcebergUtil.useCommitPool(icebergTable.newRowDelta());
+        RowDelta newRowDelta = IcebergCommitPool.apply(icebergTable.newRowDelta());
         Arrays.stream(files.dataFiles()).forEach(newRowDelta::addRows);
         Arrays.stream(files.deleteFiles()).forEach(newRowDelta::addDeletes);
         newRowDelta.commit();
       } else {
-        AppendFiles appendFiles = IcebergUtil.useCommitPool(icebergTable.newAppend());
+        AppendFiles appendFiles = IcebergCommitPool.apply(icebergTable.newAppend());
         Arrays.stream(files.dataFiles()).forEach(appendFiles::appendFile);
         appendFiles.commit();
       }

@@ -213,7 +213,7 @@ public class IcebergEventsChangeConsumer extends BaseChangeConsumer
 
       writer.close();
       WriteResult files = writer.complete();
-      AppendFiles appendFiles = IcebergUtil.useCommitPool(eventTable.newAppend());
+      AppendFiles appendFiles = IcebergCommitPool.apply(eventTable.newAppend());
       Arrays.stream(files.dataFiles()).forEach(appendFiles::appendFile);
       appendFiles.commit();
 
