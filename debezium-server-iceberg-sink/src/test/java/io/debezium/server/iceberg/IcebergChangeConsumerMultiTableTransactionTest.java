@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -55,6 +56,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -203,14 +206,25 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     verify(zEvent, times(1)).commit();
     verify(aEvent, times(1)).commit();
 
+    // the production executor, so the tables are written by concurrent threads
+    consumer.executor = Executors.newVirtualThreadPerTaskExecutor();
     setField(consumer, "numConcurrentUploads", 4);
     setField(consumer, "concurrencyLimiter", new Semaphore(4));
+    Set<Thread> writerThreads = ConcurrentHashMap.newKeySet();
+    doAnswer(
+            invocation -> {
+              writerThreads.add(Thread.currentThread());
+              return invocation.callRealMethod();
+            })
+        .when(tableOperator)
+        .addToTable(any(Table.class), anyList(), any(MultiTableTransaction.class));
     BatchEvent c2 = createBatchEvent("a_customers", 2, "Bob", 201L);
     BatchEvent o2 = createBatchEvent("z_orders", 11, "Order-11", 202L);
     BatchEvent p1 = createBatchEvent("m_products", 100, "Widget", 203L);
     consumer.handle(createCapturingEvents(List.of(c2, o2, p1)));
 
     assertEquals(2, restCatalog.committedBatches.size());
+    assertEquals(3, writerThreads.size(), "each table should be written by its own thread");
     assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_a_customers")).size());
     assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_z_orders")).size());
     assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_m_products")).size());
