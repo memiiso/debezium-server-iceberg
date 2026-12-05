@@ -2,6 +2,13 @@
 ![contributions welcome](https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat)
 ![Create Release](https://github.com/memiiso/debezium-server-iceberg/actions/workflows/release.yml/badge.svg)
 
+<p align="center"><sub>Built on</sub></p>
+<p align="center">
+  <a href="https://debezium.io/documentation/reference/stable/operations/debezium-server.html"><img src="docs/images/logos/debezium.svg" alt="Debezium" height="34"></a>&nbsp;&nbsp;
+  <a href="https://iceberg.apache.org/docs/latest/"><img src="docs/images/logos/apache-iceberg.svg" alt="Apache Iceberg" height="34"></a>&nbsp;&nbsp;
+  <a href="https://quarkus.io/guides/"><img src="docs/images/logos/quarkus.svg" alt="Quarkus" height="34"></a>
+</p>
+
 # Debezium Iceberg Consumer
 
 This project implements Debezium Server Iceberg consumer
