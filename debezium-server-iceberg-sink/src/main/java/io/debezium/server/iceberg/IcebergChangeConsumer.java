@@ -17,6 +17,7 @@ import io.debezium.server.iceberg.converter.JsonEventConverter;
 import io.debezium.server.iceberg.converter.StructEventConverter;
 import io.debezium.server.iceberg.converter.geospatial.GeospatialTypes;
 import io.debezium.server.iceberg.mapper.IcebergTableMapper;
+import io.debezium.server.iceberg.offset.IcebergOffsetBackingStore;
 import io.debezium.server.iceberg.tableoperator.IcebergTableOperator;
 import io.debezium.server.iceberg.transaction.BatchTransaction;
 import io.debezium.server.iceberg.transaction.MultiTableTransaction;
@@ -104,15 +105,8 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
     icebergCatalog =
         CatalogUtil.buildIcebergCatalog(
             config.iceberg().catalogName(), config.iceberg().icebergConfigs(), hadoopConf);
-    if (config.iceberg().multiTableTransaction()) {
-      if (!(icebergCatalog instanceof RESTCatalog)) {
-        throw new DebeziumException(
-            "Multi-table transaction (debezium.sink.iceberg.multi-table-transaction=true) requires a RESTCatalog, but found: "
-                + (icebergCatalog == null ? "null" : icebergCatalog.getClass().getName()));
-      }
-      LOGGER.info(
-          "Multi-table transaction enabled; ensure Debezium synchronous offset commits are configured "
-              + "(e.g., AlwaysCommitOffsetPolicy or offset.flush.interval.ms=0) to minimize replay duplicates on restart.");
+    if (useMultiTableTransaction()) {
+      validateMultiTableTransaction();
     }
     tableMapper = IcebergUtil.selectInstance(tableMappers, config.iceberg().tableMapper());
 
@@ -170,6 +164,9 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
                     LinkedHashMap::new,
                     Collectors.toList()));
 
+    // set when the offsets of the batch are committed in the same transaction as its data
+    IcebergOffsetBackingStore atomicOffsetStore = null;
+
     // consume list of events for each destination table
     if (!result.isEmpty()) {
       try (BatchTransaction tx = openTransaction()) {
@@ -177,6 +174,11 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
           this.processTablesInParallel(result, tx);
         } else {
           this.processTablesSequentially(result, tx);
+        }
+        if (config.iceberg().atomicOffsetCommit()) {
+          atomicOffsetStore = startedOffsetStore();
+          atomicOffsetStore.stageOffsets(
+              tx, icebergCatalog, events.records().stream().map(BatchEvent::record).toList());
         }
         tx.commit();
       }
@@ -186,14 +188,53 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
       LOGGER.trace("Processed event '{}'", record);
       record.commit();
     }
+    if (atomicOffsetStore != null) {
+      atomicOffsetStore.endAtomicCommit();
+    }
     this.logConsumerProgress(events.records().size());
   }
 
   protected BatchTransaction openTransaction() {
-    if (config.iceberg().multiTableTransaction()) {
+    if (useMultiTableTransaction()) {
       return new MultiTableTransaction((RESTCatalog) icebergCatalog);
     }
     return SingleTableTransaction.INSTANCE;
+  }
+
+  /** Atomic offset commit is a multi-table transaction including the offset table. */
+  private boolean useMultiTableTransaction() {
+    return config.iceberg().multiTableTransaction() || config.iceberg().atomicOffsetCommit();
+  }
+
+  void validateMultiTableTransaction() {
+    if (!(icebergCatalog instanceof RESTCatalog)) {
+      throw new DebeziumException(
+          "Multi-table transaction (debezium.sink.iceberg.multi-table-transaction=true or debezium.sink.iceberg.atomic-offset-commit=true) requires a RESTCatalog, but found: "
+              + (icebergCatalog == null ? "null" : icebergCatalog.getClass().getName()));
+    }
+    if (!config.iceberg().atomicOffsetCommit()) {
+      LOGGER.info(
+          "Multi-table transaction enabled; ensure Debezium synchronous offset commits are configured "
+              + "(e.g., AlwaysCommitOffsetPolicy or offset.flush.interval.ms=0) to minimize replay duplicates on restart.");
+      return;
+    }
+    if (!IcebergOffsetBackingStore.class.getName().equals(config.debezium().offsetStorage())) {
+      throw new DebeziumException(
+          "Atomic offset commit (debezium.sink.iceberg.atomic-offset-commit=true) requires `debezium.source.offset.storage` to be "
+              + IcebergOffsetBackingStore.class.getName());
+    }
+    // concurrent tasks would commit the single offset row concurrently
+    if (config.debezium().tasksMax() > 1) {
+      throw new DebeziumException(
+          "Atomic offset commit (debezium.sink.iceberg.atomic-offset-commit=true) requires a single connector task, but `debezium.source.tasks.max` is "
+              + config.debezium().tasksMax());
+    }
+    LOGGER.info("Atomic offset commit enabled, data and offsets are committed in one transaction");
+  }
+
+  private IcebergOffsetBackingStore startedOffsetStore() {
+    return IcebergOffsetBackingStore.started()
+        .orElseThrow(() -> new DebeziumException("Iceberg offset storage is not started!"));
   }
 
   /**

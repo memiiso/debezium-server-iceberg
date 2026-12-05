@@ -28,6 +28,7 @@ import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.MetadataUpdate;
+import org.apache.iceberg.OverwriteFiles;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -291,13 +292,26 @@ public class MultiTableTransaction implements BatchTransaction {
   private static void replaySnapshot(
       Transaction rebased, TableIdentifier tableId, Table stagedTable, Snapshot snapshot) {
     SnapshotChanges changes = SnapshotChanges.builderFor(stagedTable).snapshot(snapshot).build();
-    if (changes.removedDataFiles().iterator().hasNext()
-        || changes.removedDeleteFiles().iterator().hasNext()) {
+    if (changes.removedDeleteFiles().iterator().hasNext()) {
       throw new DebeziumException(
-          "Snapshot of table " + tableId + " removes files; cannot rebase commit on retry");
+          "Snapshot of table " + tableId + " removes delete files; cannot rebase commit on retry");
     }
 
-    if (changes.addedDeleteFiles().iterator().hasNext()) {
+    if (changes.removedDataFiles().iterator().hasNext()) {
+      // Replacing files, e.g. the offset row, is only valid on the snapshot they were staged on: a
+      // concurrent change of the table would be overwritten.
+      Snapshot current = rebased.table().currentSnapshot();
+      if (current == null || !Objects.equals(current.snapshotId(), snapshot.parentId())) {
+        throw new DebeziumException(
+            "Table "
+                + tableId
+                + " changed concurrently; cannot rebase a commit removing its files on retry");
+      }
+      OverwriteFiles overwrite = IcebergCommitPool.apply(rebased.newOverwrite());
+      changes.removedDataFiles().forEach(overwrite::deleteFile);
+      changes.addedDataFiles().forEach(overwrite::addFile);
+      overwrite.commit();
+    } else if (changes.addedDeleteFiles().iterator().hasNext()) {
       RowDelta rowDelta = IcebergCommitPool.apply(rebased.newRowDelta());
       changes.addedDataFiles().forEach(rowDelta::addRows);
       changes.addedDeleteFiles().forEach(rowDelta::addDeletes);
