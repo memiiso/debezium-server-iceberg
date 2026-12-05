@@ -19,6 +19,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -55,7 +56,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -82,6 +89,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.WriteResult;
+import org.apache.iceberg.relocated.com.google.common.util.concurrent.MoreExecutors;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.types.Types;
 import org.apache.kafka.connect.data.SchemaBuilder;
@@ -163,6 +171,9 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     consumer.icebergCatalog = restCatalog;
     consumer.icebergTableOperator = tableOperator;
     consumer.tableMapper = mapper;
+    // Mockito static mocks only apply to the thread creating them, and a test interrupts the thread
+    // committing the batch: write the batches on the calling thread
+    consumer.executor = MoreExecutors.newDirectExecutorService();
     setField(consumer, "numConcurrentUploads", 1);
     setField(consumer, "concurrentUploadsTimeoutMinutes", 5);
     IcebergChangeConsumer.keyValueChangeEventFormat = "json";
@@ -199,20 +210,79 @@ class IcebergChangeConsumerMultiTableTransactionTest {
     verify(zEvent, times(1)).commit();
     verify(aEvent, times(1)).commit();
 
+    // the production executor, so the tables are written by concurrent threads
+    consumer.executor = Executors.newVirtualThreadPerTaskExecutor();
     setField(consumer, "numConcurrentUploads", 4);
     setField(consumer, "concurrencyLimiter", new Semaphore(4));
+    Set<Thread> writerThreads = ConcurrentHashMap.newKeySet();
+    doAnswer(
+            invocation -> {
+              writerThreads.add(Thread.currentThread());
+              return invocation.callRealMethod();
+            })
+        .when(tableOperator)
+        .addToTable(any(Table.class), anyList(), any(MultiTableTransaction.class));
     BatchEvent c2 = createBatchEvent("a_customers", 2, "Bob", 201L);
     BatchEvent o2 = createBatchEvent("z_orders", 11, "Order-11", 202L);
     BatchEvent p1 = createBatchEvent("m_products", 100, "Widget", 203L);
     consumer.handle(createCapturingEvents(List.of(c2, o2, p1)));
 
     assertEquals(2, restCatalog.committedBatches.size());
+    assertEquals(3, writerThreads.size(), "each table should be written by its own thread");
     assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_a_customers")).size());
     assertEquals(2, restCatalog.readRecords(tableId("debeziumcdc_z_orders")).size());
     assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_m_products")).size());
     verify(c2, times(1)).commit();
     verify(o2, times(1)).commit();
     verify(p1, times(1)).commit();
+  }
+
+  /** On stop, the engine interrupts the polling thread: the batch must be written anyway. */
+  @Test
+  void testWritesBatchWhenPollingThreadIsInterrupted() throws Exception {
+    consumer.executor = Executors.newVirtualThreadPerTaskExecutor();
+    CountDownLatch committing = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    // like a real catalog or S3 call, the commit fails if its thread is interrupted
+    restCatalog.onCommitAttempt =
+        () -> {
+          committing.countDown();
+          try {
+            release.await();
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("commit interrupted", e);
+          }
+        };
+    BatchEvent customer = createBatchEvent("inventory.customers", 1, "Alice", 100L);
+    BatchEvent order = createBatchEvent("inventory.orders", 10, "Order-10", 101L);
+    CompletableFuture<Boolean> interruptedAfterHandle = new CompletableFuture<>();
+    Thread pollingThread =
+        new Thread(
+            () -> {
+              try {
+                consumer.handle(createCapturingEvents(List.of(customer, order)));
+                interruptedAfterHandle.complete(Thread.currentThread().isInterrupted());
+              } catch (Throwable e) {
+                interruptedAfterHandle.completeExceptionally(e);
+              }
+            });
+    pollingThread.start();
+    assertTrue(committing.await(30, TimeUnit.SECONDS));
+    pollingThread.interrupt();
+
+    assertThrows(
+        TimeoutException.class,
+        () -> interruptedAfterHandle.get(500, TimeUnit.MILLISECONDS),
+        "handle() should keep waiting for the batch after the interrupt");
+    release.countDown();
+    assertTrue(
+        interruptedAfterHandle.get(30, TimeUnit.SECONDS), "interrupt status should be restored");
+    assertEquals(1, restCatalog.committedBatches.size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_customers")).size());
+    assertEquals(1, restCatalog.readRecords(tableId("debeziumcdc_inventory_orders")).size());
+    verify(customer, times(1)).commit();
+    verify(order, times(1)).commit();
   }
 
   @ParameterizedTest

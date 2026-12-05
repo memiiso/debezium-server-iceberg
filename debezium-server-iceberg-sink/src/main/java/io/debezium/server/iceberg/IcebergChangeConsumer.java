@@ -55,9 +55,12 @@ import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.relocated.com.google.common.base.Throwables;
+import org.apache.iceberg.relocated.com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 /**
  * Implementation of the consumer that delivers the messages to iceberg tables.
@@ -172,13 +175,33 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
 
     // consume list of events for each destination table
     if (!result.isEmpty()) {
-      try (BatchTransaction tx = openTransaction()) {
-        if (numConcurrentUploads > 1) {
-          this.processTablesInParallel(result, tx);
-        } else {
-          this.processTablesSequentially(result, tx);
-        }
-        tx.commit();
+      // The engine interrupts this thread on stop: write the batch on another thread and wait
+      // through the interrupt, so it isn't aborted after some of its tables are committed.
+      Map<String, String> loggingContext = MDC.getCopyOfContextMap();
+      Future<?> batch =
+          executor.submit(
+              () -> {
+                if (loggingContext != null) {
+                  MDC.setContextMap(loggingContext);
+                }
+                try (BatchTransaction tx = openTransaction()) {
+                  if (numConcurrentUploads > 1) {
+                    this.processTablesInParallel(result, tx);
+                  } else {
+                    this.processTablesSequentially(result, tx);
+                  }
+                  tx.commit();
+                } finally {
+                  MDC.clear();
+                }
+                return null;
+              });
+      try {
+        // restores the interrupt flag when done, so the engine keeps stopping
+        Uninterruptibles.getUninterruptibly(batch);
+      } catch (ExecutionException e) {
+        Throwables.throwIfUnchecked(e.getCause());
+        throw new DebeziumException("Failed to write the batch", e.getCause());
       }
     }
 
