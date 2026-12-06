@@ -26,6 +26,7 @@ The following table details version compatibility across all releases and tags, 
 
 | Release / Tag | Release Date | Debezium Version | Iceberg Version | Spark Runtime | Java | Key Capabilities & Highlights |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`1.3.0.Final`** | 2026-12-06 | `3.7.0.Final` | `1.12.0` | `4.0.3` | `21` | Debezium 3.7 (#751), Iceberg v3 Geospatial (#774), multi-table REST transactions & conflict retry (#803, #804), graceful shutdown & offset safety (#806, #807, #809, #810), mapped table grouping (#802) |
 | **`1.2.1.Final`** | 2026-10-26 | `3.6.3.Final` | `1.11.0` | `4.0.3` | `21` | Commit failure safety (#778), RetainLast batch deduplicator (#768), batch encounter ordering (#770), eliminate duplicate catalog RPC (#769), assembly ordering (#779) |
 | **`1.2.0.Final`** | 2026-10-04 | `3.6.3.Final` | `1.11.0` | `4.0.3` | `21` | Iceberg v3 Deletion Vectors (#720), parallel upload safety (#754), nullable field defaults (#749), queue byte limit (#762) |
 | **`1.1.1.Final`** | 2026-09-29 | `3.6.3.Final` | `1.10.2` | `4.0.3` | `21` | Upgraded to Debezium 3.6.3.Final |
