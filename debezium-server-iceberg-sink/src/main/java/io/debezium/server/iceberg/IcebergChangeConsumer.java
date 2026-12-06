@@ -147,55 +147,13 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
 
   @Override
   public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
-    final boolean skipHeartbeats = config.debezium().topicHeartbeatSkipConsuming();
-    final Map<String, TableIdentifier> destinationCache = new HashMap<>();
-
-    // Filter skipped heartbeat events and group events by mapped TableIdentifier (per iceberg
-    // table)
-    Map<TableIdentifier, List<EventConverter>> result =
-        events.records().stream()
-            .filter(
-                (BatchEvent e) ->
-                    !(skipHeartbeats && config.debezium().isHeartbeatTopic(e.destination())))
-            .map(
-                (BatchEvent e) -> {
-                  return switch (keyValueChangeEventFormat) {
-                    case "json" -> new JsonEventConverter(e, config);
-                    case "connect" -> new StructEventConverter(e, config);
-                    default ->
-                        throw new DebeziumException(
-                            "Unsupported format:" + keyValueChangeEventFormat);
-                  };
-                })
-            .collect(
-                Collectors.groupingBy(
-                    e -> destinationCache.computeIfAbsent(e.destination(), this::mapDestination),
-                    LinkedHashMap::new,
-                    Collectors.toList()));
+    Map<TableIdentifier, List<EventConverter>> result = groupByTable(events);
 
     // consume list of events for each destination table
     if (!result.isEmpty()) {
       // The engine interrupts this thread on stop: write the batch on another thread and wait
       // through the interrupt, so it isn't aborted after some of its tables are committed.
-      Map<String, String> loggingContext = MDC.getCopyOfContextMap();
-      Future<?> batch =
-          executor.submit(
-              () -> {
-                if (loggingContext != null) {
-                  MDC.setContextMap(loggingContext);
-                }
-                try (BatchTransaction tx = openTransaction()) {
-                  if (numConcurrentUploads > 1) {
-                    this.processTablesInParallel(result, tx);
-                  } else {
-                    this.processTablesSequentially(result, tx);
-                  }
-                  tx.commit();
-                } finally {
-                  MDC.clear();
-                }
-                return null;
-              });
+      Future<Void> batch = executor.submit(withMdc(() -> writeBatch(result)));
       try {
         // restores the interrupt flag when done, so the engine keeps stopping
         Uninterruptibles.getUninterruptibly(batch);
@@ -210,6 +168,63 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
       record.commit();
     }
     this.logConsumerProgress(events.records().size());
+  }
+
+  /**
+   * Filters skipped heartbeat events and groups the events by mapped TableIdentifier (per iceberg
+   * table).
+   */
+  private Map<TableIdentifier, List<EventConverter>> groupByTable(
+      CapturingEvents<BatchEvent> events) {
+    final boolean skipHeartbeats = config.debezium().topicHeartbeatSkipConsuming();
+    final Map<String, TableIdentifier> destinationCache = new HashMap<>();
+    return events.records().stream()
+        .filter(
+            (BatchEvent e) ->
+                !(skipHeartbeats && config.debezium().isHeartbeatTopic(e.destination())))
+        .map(
+            (BatchEvent e) -> {
+              return switch (keyValueChangeEventFormat) {
+                case "json" -> new JsonEventConverter(e, config);
+                case "connect" -> new StructEventConverter(e, config);
+                default ->
+                    throw new DebeziumException("Unsupported format:" + keyValueChangeEventFormat);
+              };
+            })
+        .collect(
+            Collectors.groupingBy(
+                e -> destinationCache.computeIfAbsent(e.destination(), this::mapDestination),
+                LinkedHashMap::new,
+                Collectors.toList()));
+  }
+
+  /** Writes and commits the batch to its destination tables. */
+  private Void writeBatch(Map<TableIdentifier, List<EventConverter>> eventsByTable)
+      throws Exception {
+    try (BatchTransaction tx = openTransaction()) {
+      if (numConcurrentUploads > 1) {
+        this.processTablesInParallel(eventsByTable, tx);
+      } else {
+        this.processTablesSequentially(eventsByTable, tx);
+      }
+      tx.commit();
+    }
+    return null;
+  }
+
+  /** Wraps the task to run with the caller's MDC, so the connector log context is kept. */
+  private static <T> Callable<T> withMdc(Callable<T> task) {
+    Map<String, String> loggingContext = MDC.getCopyOfContextMap();
+    return () -> {
+      if (loggingContext != null) {
+        MDC.setContextMap(loggingContext);
+      }
+      try {
+        return task.call();
+      } finally {
+        MDC.clear();
+      }
+    };
   }
 
   protected BatchTransaction openTransaction() {
