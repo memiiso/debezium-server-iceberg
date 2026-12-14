@@ -53,6 +53,7 @@ public class IcebergChangeConsumerMysqlIT extends BaseTest {
             + "VALUES  (1,1,'data'),(1,2,'data'),(1,3,'data'),(1,4,'data') ;";
     String sqlDelete = "DELETE FROM inventory.test_delete_table where c_id = 1 ;";
 
+    awaitSnapshotData();
     SourceMysqlDB.runSQL(sqlCreate);
     SourceMysqlDB.runSQL(sqlInsert);
     Awaitility.await()

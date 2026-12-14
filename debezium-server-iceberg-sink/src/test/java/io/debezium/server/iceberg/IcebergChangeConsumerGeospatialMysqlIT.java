@@ -87,6 +87,7 @@ public class IcebergChangeConsumerGeospatialMysqlIT extends BaseTest {
                         ? "ST_GeomFromText('" + c[1] + "', 4326, 'axis-order=long-lat')"
                         : "ST_GeomFromText('" + c[1] + "')")
             .collect(Collectors.joining(", "));
+    awaitSnapshotData();
     SourceMysqlDB.runSQL(
         "CREATE TABLE inventory.geo_types (id INTEGER PRIMARY KEY, "
             + columnDefinitions

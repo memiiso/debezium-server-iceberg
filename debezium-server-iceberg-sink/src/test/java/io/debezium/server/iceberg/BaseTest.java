@@ -77,6 +77,25 @@ public class BaseTest {
     return getTableDataV2(ICEBERG_CATALOG_TABLE_NAMESPACE, table);
   }
 
+  /**
+   * Waits until the initial snapshot has written rows of {@code inventory.customers}. Call it
+   * before changing the source database: the MySQL snapshot lists the tables before it reads the
+   * binlog position streaming starts from, so a table created in between is in neither the snapshot
+   * nor the stream. Snapshot rows are only sent once that position is read.
+   */
+  public void awaitSnapshotData() {
+    Awaitility.await()
+        .atMost(Duration.ofSeconds(120))
+        .until(
+            () -> {
+              try (CloseableIterable<Record> rows = getTableDataV2("testc.inventory.customers")) {
+                return rows.iterator().hasNext();
+              } catch (Exception e) {
+                return false;
+              }
+            });
+  }
+
   public void printTableData(CloseableIterable<Record> data) throws IOException {
     try (CloseableIterable<Record> records = data) {
       List<Record> recordList = Lists.newArrayList(records);

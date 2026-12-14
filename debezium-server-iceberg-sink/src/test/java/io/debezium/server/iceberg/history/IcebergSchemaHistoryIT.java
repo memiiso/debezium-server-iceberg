@@ -49,6 +49,7 @@ public class IcebergSchemaHistoryIT extends BaseSparkTest {
             + " c_data TEXT,"
             + "  PRIMARY KEY (c_id)"
             + " );";
+    awaitSnapshotData();
     SourceMysqlDB.runSQL(sqlCreate);
     String sqlInsert =
         "INSERT INTO inventory.test_schema_history_ddl (c_id, c_data ) "
