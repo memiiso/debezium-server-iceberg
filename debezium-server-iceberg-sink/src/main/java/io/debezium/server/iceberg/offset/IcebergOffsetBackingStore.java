@@ -19,6 +19,8 @@ import io.debezium.config.Configuration;
 import io.debezium.server.iceberg.IcebergCommitPool;
 import io.debezium.server.iceberg.IcebergUtil;
 import io.debezium.server.iceberg.tableoperator.UnpartitionedAppendWriter;
+import io.debezium.server.iceberg.transaction.BatchTransaction;
+import io.debezium.storage.kafka.offset.KafkaOffsetStoreConverter;
 import io.debezium.util.Strings;
 import jakarta.enterprise.context.Dependent;
 import java.io.File;
@@ -31,10 +33,12 @@ import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -57,8 +61,10 @@ import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Types;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.runtime.WorkerConfig;
+import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
 import org.apache.kafka.connect.storage.OffsetBackingStore;
+import org.apache.kafka.connect.storage.OffsetStorageWriter;
 import org.apache.kafka.connect.util.Callback;
 import org.apache.kafka.connect.util.SafeObjectInputStream;
 import org.slf4j.Logger;
@@ -77,7 +83,19 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
   protected static final ObjectMapper mapper = new ObjectMapper();
   public static final String CONFIGURATION_FIELD_PREFIX_STRING = "offset.storage.";
   private static final Logger LOG = LoggerFactory.getLogger(IcebergOffsetBackingStore.class);
+  // The engine creates the store from the class name in `debezium.source.offset.storage`, not
+  // through CDI, so the consumer cannot get it injected.
+  private static volatile IcebergOffsetBackingStore started;
   protected Map<String, String> data = new HashMap<>();
+  // guards the offsets: the engine flushes them on the store executor, the consumer commits them
+  // on its own thread
+  private final Object offsetLock = new Object();
+  // offsets written by the last atomic commit, the engine flushes them again after the batch
+  private Map<String, String> atomicallyCommitted;
+  // from the staging of an atomic commit until the engine has the offsets of the batch
+  private boolean atomicCommitInProgress;
+  // namespace of the offset keys
+  private String engineName;
   Catalog icebergCatalog;
   private String tableFullName;
   private TableIdentifier tableId;
@@ -99,6 +117,7 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
     icebergCatalog = storageConfig.icebergCatalog();
     tableFullName = storageConfig.tableFullName();
     tableId = storageConfig.tableIdentifier();
+    engineName = config.originalsStrings().get("name");
   }
 
   @Override
@@ -107,6 +126,7 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
     LOG.info("Starting IcebergOffsetBackingStore table:{}", tableFullName);
     initializeTable();
     load();
+    started = this;
   }
 
   @Override
@@ -114,6 +134,9 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
     if (executor != null) {
       shutdownExecutorServiceQuietly(executor, 30, TimeUnit.SECONDS);
       executor = null;
+    }
+    if (started == this) {
+      started = null;
     }
     LOG.info("Stopped IcebergOffsetBackingStore table:{}", tableFullName);
   }
@@ -198,6 +221,17 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
 
   protected void save(Map<String, String> offsets) {
     LOG.debug("Saving offset data to iceberg table...");
+    replaceOffsetRow(offsetTable, offsets);
+    LOG.debug("Successfully saved offset data to iceberg table");
+  }
+
+  /**
+   * Replaces the single row of the offset table.
+   *
+   * @param table the offset table, or its view in a transaction to only stage the change
+   * @param offsets the offsets to write
+   */
+  private void replaceOffsetRow(Table table, Map<String, String> offsets) {
     try {
       String dataJson = mapper.writeValueAsString(offsets);
       LOG.debug("Saving offset data {}", dataJson);
@@ -222,12 +256,10 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
         writer.close();
         WriteResult files = writer.complete();
 
-        OverwriteFiles overwrite = IcebergCommitPool.apply(offsetTable.newOverwrite());
+        OverwriteFiles overwrite = IcebergCommitPool.apply(table.newOverwrite());
         overwrite.overwriteByRowFilter(Expressions.alwaysTrue());
         Arrays.stream(files.dataFiles()).forEach(overwrite::addFile);
         overwrite.commit();
-
-        LOG.debug("Successfully saved offset data to iceberg table");
       }
 
     } catch (IOException e) {
@@ -268,17 +300,7 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
     return executor.submit(
         () -> {
           try {
-            // get() serves only saved offsets: on stop, Debezium acknowledges what it reads to the
-            // source (e.g. flushes the Postgres replication slot), which must not get ahead of them
-            Map<String, String> updated = new HashMap<>(data);
-            for (Map.Entry<ByteBuffer, ByteBuffer> entry : values.entrySet()) {
-              if (entry.getKey() == null) {
-                continue;
-              }
-              updated.put(fromByteBuffer(entry.getKey()), fromByteBuffer(entry.getValue()));
-            }
-            save(updated);
-            data = updated;
+            update(values);
             if (callback != null) {
               callback.onCompletion(null, null);
             }
@@ -293,13 +315,138 @@ public class IcebergOffsetBackingStore extends MemoryOffsetBackingStore
         });
   }
 
+  private void update(Map<ByteBuffer, ByteBuffer> values) {
+    synchronized (offsetLock) {
+      if (atomicCommitInProgress) {
+        throw new DebeziumException(
+            "Offsets not saved: an atomic offset commit is in progress or has failed, the offset table may hold newer offsets");
+      }
+      // get() serves only saved offsets: on stop, Debezium acknowledges what it reads to the
+      // source (e.g. flushes the Postgres replication slot), which must not get ahead of them
+      Map<String, String> updated = new HashMap<>(data);
+      putOffsets(updated, values);
+      if (updated.equals(atomicallyCommitted)) {
+        LOG.debug("Offsets already committed with the data");
+        return;
+      }
+      atomicallyCommitted = null;
+      save(updated);
+      data = updated;
+    }
+  }
+
+  private static void putOffsets(Map<String, String> target, Map<ByteBuffer, ByteBuffer> values) {
+    for (Map.Entry<ByteBuffer, ByteBuffer> entry : values.entrySet()) {
+      if (entry.getKey() == null) {
+        continue;
+      }
+      target.put(fromByteBuffer(entry.getKey()), fromByteBuffer(entry.getValue()));
+    }
+  }
+
+  /**
+   * @return the store started by the Debezium engine, empty when it uses another offset storage
+   */
+  public static Optional<IcebergOffsetBackingStore> started() {
+    return Optional.ofNullable(started);
+  }
+
+  /**
+   * Stages the offsets of a batch in the transaction of its data, to commit both atomically.
+   *
+   * <p>From here until {@link #endAtomicCommit()}, the offsets flushed by the engine are not saved.
+   * They are older than the ones of the batch, which the offset table may already hold when the
+   * commit fails without telling whether it was applied: saving them would replay the batch.
+   *
+   * @param batchTransaction transaction of the batch, staging its changes
+   * @param sinkCatalog catalog committing the transaction, it must hold the offset table
+   * @param records all the records of the batch, in source order
+   */
+  public void stageOffsets(
+      BatchTransaction batchTransaction, Catalog sinkCatalog, List<SourceRecord> records) {
+    Table sinkOffsetTable = loadOffsetTable(sinkCatalog);
+    synchronized (offsetLock) {
+      Map<String, String> offsets = new HashMap<>(data);
+      putOffsets(offsets, serializeOffsets(records));
+      atomicCommitInProgress = true;
+      replaceOffsetRow(batchTransaction.enlist(tableId, sinkOffsetTable), offsets);
+      batchTransaction.onCommit(
+          () -> {
+            synchronized (offsetLock) {
+              data = new HashMap<>(offsets);
+              atomicallyCommitted = offsets;
+            }
+          });
+    }
+  }
+
+  /**
+   * To call once the records of a batch committed with {@link #stageOffsets} are marked processed:
+   * the offsets the engine flushes are then at least as recent as the committed ones.
+   */
+  public void endAtomicCommit() {
+    synchronized (offsetLock) {
+      atomicCommitInProgress = false;
+    }
+  }
+
+  private Table loadOffsetTable(Catalog sinkCatalog) {
+    // compared by uuid, not by configuration: the offset storage can set another uri, warehouse or
+    // prefix than the sink, the offsets would then not be committed to the table read on restart
+    return IcebergUtil.loadIcebergTable(sinkCatalog, tableId)
+        .filter(table -> table.uuid().equals(offsetTable.uuid()))
+        .orElseThrow(
+            () ->
+                new DebeziumException(
+                    "Offset table `"
+                        + tableFullName
+                        + "` of the offset storage is not in the sink catalog, both must use the same catalog to commit the offsets with the data"));
+  }
+
+  /**
+   * Serializes the offsets of the records the way the Debezium engine does when it flushes them.
+   */
+  private Map<ByteBuffer, ByteBuffer> serializeOffsets(List<SourceRecord> records) {
+    if (Strings.isNullOrEmpty(engineName)) {
+      throw new DebeziumException("Engine name not found in the offset storage configuration");
+    }
+    Map<ByteBuffer, ByteBuffer> serialized = new HashMap<>();
+    OffsetBackingStore capture =
+        new MemoryOffsetBackingStore() {
+          @Override
+          public Future<Void> set(Map<ByteBuffer, ByteBuffer> values, Callback<Void> callback) {
+            serialized.putAll(values);
+            callback.onCompletion(null, null);
+            return CompletableFuture.completedFuture(null);
+          }
+
+          @Override
+          public Set<Map<String, Object>> connectorPartitions(String connectorName) {
+            return Set.of();
+          }
+        };
+    OffsetStorageWriter writer =
+        new OffsetStorageWriter(
+            capture,
+            engineName,
+            KafkaOffsetStoreConverter.jsonConverter(true),
+            KafkaOffsetStoreConverter.jsonConverter(false));
+    records.forEach(r -> writer.offset(r.sourcePartition(), r.sourceOffset()));
+    if (writer.beginFlush() && writer.doFlush((error, result) -> {}) == null) {
+      throw new DebeziumException("Failed to serialize the offsets of the batch");
+    }
+    return serialized;
+  }
+
   @Override
   public Future<Map<ByteBuffer, ByteBuffer>> get(final Collection<ByteBuffer> keys) {
     return executor.submit(
         () -> {
           Map<ByteBuffer, ByteBuffer> result = new HashMap<>();
-          for (ByteBuffer key : keys) {
-            result.put(key, toByteBuffer(data.get(fromByteBuffer(key))));
+          synchronized (offsetLock) {
+            for (ByteBuffer key : keys) {
+              result.put(key, toByteBuffer(data.get(fromByteBuffer(key))));
+            }
           }
           return result;
         });

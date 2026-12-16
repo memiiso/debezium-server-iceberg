@@ -45,6 +45,7 @@ When event and key schema information is enabled (`debezium.format.value.schemas
 | `debezium.sink.batch.concurrent-uploads.timeout-minutes`     | `60`                                                          | The maximum time in minutes to wait for all parallel uploads to complete before timing out. This is only effective when `debezium.sink.batch.concurrent-uploads` is greater than 1.                                                                                                                               |
 | `debezium.sink.iceberg.openlineage-enabled`                  | `false`                                                       | Enables OpenLineage metadata logging for Iceberg commits.                                                                                                                                                                                                                                                         |
 | `debezium.sink.iceberg.multi-table-transaction`              | `false`                                                       | Commits all destination Iceberg tables modified in a batch atomically in a single catalog transaction. Requires an Iceberg REST catalog that supports multi-table transactions. See [Multi-Table Batch Transactions](#multi-table-batch-transactions).                                                            |
+| `debezium.sink.iceberg.atomic-offset-commit`                 | `false`                                                       | Commits the Debezium offsets in the same catalog transaction as the data (exactly-once). Implies `multi-table-transaction`. See [Exactly-once](#exactly-once-atomic-offset-commit).                                                                                                                               |
 | `debezium.sink.iceberg.{iceberg.prop.name}`                  |                                                               | [Iceberg config](https://iceberg.apache.org/docs/latest/configuration/) These Iceberg settings are passed to Iceberg without the `debezium.sink.iceberg.` prefix.                                                                                                                                                 |
 | `debezium.source.offset.storage`                             | `io.debezium.server.iceberg.offset.IcebergOffsetBackingStore` | The name of the Java class that is responsible for persistence of connector offsets. see [debezium doc](https://debezium.io/documentation/reference/stable/development/engine.html#advanced-consuming). Set to `io.debezium.server.iceberg.offset.IcebergOffsetBackingStore` to use Iceberg table                 |
 | `debezium.source.offset.storage.iceberg.table-name`          | `_debezium_offset_storage`                                    | Destination Iceberg table name to store connector offset information.                                                                                                                                                                                                                                             |
@@ -251,7 +252,33 @@ debezium.source.offset.commit.policy=io.debezium.engine.spi.OffsetCommitPolicy$A
 * **New tables:** Tables discovered for the first time in a batch are created empty first, then populated atomically as part of the batch transaction.
 * **Conflict & timeout handling:** Retries `CommitFailedException` conflicts using Iceberg's default commit retry settings (up to 4 retries with exponential backoff and jitter) by rebasing staged schema and data/delete files onto refreshed table metadata (reusing already-written Parquet files and cleaning rejected-attempt manifests on commit). On `CommitStateUnknownException`, reconciles staged snapshot IDs against the catalog before failing.
 * **Failure cleanup:** If staging or the catalog commit fails with a cleanable error, uncommitted data and manifest files are cleaned up automatically. If a commit outcome remains unknown after reconciliation, files are preserved untouched so they can be cleaned up later via Iceberg's `remove_orphan_files` procedure.
-* **Offset persistence:** Debezium persists source offsets separately after the batch returns (at-least-once delivery across crashes immediately after commit). Enable `debezium.sink.iceberg.upsert=true` if you need idempotent replay on restart.
+* **Offset persistence:** Debezium persists source offsets separately after the batch returns (at-least-once delivery across crashes immediately after commit). Enable `debezium.sink.iceberg.upsert=true` if you need idempotent replay on restart, or [atomic offset commit](#exactly-once-atomic-offset-commit) to not replay committed batches.
+
+### Exactly-once (atomic offset commit)
+
+With `debezium.sink.iceberg.atomic-offset-commit=true`, the offsets of a batch are committed in the **same** catalog transaction as its data, in the offset table of `IcebergOffsetBackingStore`. Either both are committed or neither is, so a restart does not write a committed batch again, in append mode too.
+
+```properties
+debezium.sink.iceberg.type=rest
+debezium.sink.iceberg.uri=http://catalog:8181
+debezium.sink.iceberg.atomic-offset-commit=true
+debezium.source.offset.storage=io.debezium.server.iceberg.offset.IcebergOffsetBackingStore
+```
+
+Requirements:
+
+* A REST catalog whose multi-table transactions are atomic, for example Lakekeeper or Apache Polaris. **Not** the Iceberg REST fixture or the Hive REST catalog: on a concurrent commit they can drop the changes of one table and still commit the others, losing a batch ([apache/iceberg#18758](https://github.com/apache/iceberg/issues/18758)).
+* `debezium.source.offset.storage` is `IcebergOffsetBackingStore`, using the same catalog as the sink. Each batch checks the offset table of the sink catalog is the one the offset storage reads (same table uuid).
+* A single connector task (`debezium.source.tasks.max=1`, the default), the tasks share the offset table.
+
+Behavior:
+
+* The offsets are serialized the way the Debezium engine does it, so the engine's own flush after the batch finds them already saved. Batches without data (heartbeats) have their offsets saved by the engine as usual.
+* When a commit fails, or the server is stopped during it, the offset storage does not save the offsets the engine still holds: they could be older than the ones in the table. The restart resumes from the offset table, an error `Offsets not saved` can be logged while stopping.
+* A commit conflict on a data table is retried like any multi-table transaction. The batch fails, and is replayed on restart, when the offset table itself was changed concurrently.
+* The guarantee is per batch, not per source transaction: a large source transaction can be split across batches.
+* An initial snapshot interrupted before completion is restarted by the connector, its rows already written can be duplicated in append mode.
+* Every batch adds a snapshot to the offset table: expire its snapshots like the ones of the data tables.
 
 ## Debezium Offset Storage
 

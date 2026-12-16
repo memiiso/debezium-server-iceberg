@@ -55,6 +55,10 @@ public interface DebeziumConfig {
   @WithDefault("_debezium_offset_storage")
   String offsetStorageTable();
 
+  @WithName("debezium.source.tasks.max")
+  @WithDefault("1")
+  int tasksMax();
+
   // Save schema history to iceberg table
   @WithName("debezium.source.schema.history.internal")
   @WithDefault("io.debezium.server.iceberg.history.IcebergSchemaHistory")
