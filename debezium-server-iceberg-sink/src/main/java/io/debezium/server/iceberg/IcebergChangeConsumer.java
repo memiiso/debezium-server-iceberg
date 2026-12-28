@@ -95,6 +95,7 @@ public class IcebergChangeConsumer implements DebeziumServerConsumer<CapturingEv
   void connect() {
     config.debezium().validateTemporalPrecisionMode();
     GeospatialTypes.validateConfig(config.iceberg());
+    config.iceberg().validateTimestampNs();
 
     JsonEventConverter.initializeStaticSerdes();
     keyValueChangeEventFormat = config.debezium().keyValueChangeEventFormat();

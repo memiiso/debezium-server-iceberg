@@ -12,6 +12,7 @@ import io.debezium.DebeziumException;
 import io.debezium.embedded.EmbeddedEngineChangeEvent;
 import io.debezium.runtime.BatchEvent;
 import io.debezium.serde.DebeziumSerdes;
+import io.debezium.server.iceberg.DebeziumConfig;
 import io.debezium.server.iceberg.GlobalConfig;
 import io.debezium.server.iceberg.converter.geospatial.GeospatialValues;
 import io.debezium.server.iceberg.tableoperator.Operation;
@@ -358,6 +359,14 @@ public class StructEventConverter extends AbstractEventConverter implements Even
       case TIMESTAMP:
         return convertTimestampValue(
             connectValue, (Types.TimestampType) icebergType, icebergFieldName, logicalTypeName);
+      case TIMESTAMP_NANO:
+        // metadata fields always have milliseconds, whatever the precision mode is
+        if (DebeziumConfig.TS_MS_FIELDS.contains(icebergFieldName)) {
+          return DateTimeUtils.timestamptzFromMillis((Long) connectValue);
+        }
+        return ((Types.TimestampNanoType) icebergType).shouldAdjustToUTC()
+            ? convertOffsetDateTime(connectValue, logicalTypeName)
+            : convertLocalDateTime(connectValue, logicalTypeName);
       default:
         throw new UnsupportedOperationException("Unsupported Iceberg type: " + icebergType);
     }

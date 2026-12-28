@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.debezium.DebeziumException;
+import io.debezium.jdbc.TemporalPrecisionMode;
 import io.debezium.server.iceberg.DebeziumConfig;
 import io.debezium.server.iceberg.GlobalConfig;
 import io.debezium.server.iceberg.converter.geospatial.GeospatialTypes;
@@ -327,7 +328,11 @@ public class JsonSchemaConverter implements io.debezium.server.iceberg.converter
         return switch (fieldTypeName) {
           case "io.debezium.time.Timestamp" -> Types.TimestampType.withoutZone();
           case "io.debezium.time.MicroTimestamp" -> Types.TimestampType.withoutZone();
-          case "io.debezium.time.NanoTimestamp" -> Types.TimestampType.withoutZone();
+          // the value of a json event has no unit, it is read according to the precision mode
+          case "io.debezium.time.NanoTimestamp" ->
+              config.debezium().temporalPrecisionMode() == TemporalPrecisionMode.NANOSECONDS
+                  ? DateTimeUtils.timestampType(config.iceberg(), false)
+                  : Types.TimestampType.withoutZone();
           case "org.apache.kafka.connect.data.Timestamp" -> Types.TimestampType.withoutZone();
           // NOTE: Time type is disable for the moment, it's not supported by spark
           //          //"Represents the number of milliseconds"
@@ -353,8 +358,12 @@ public class JsonSchemaConverter implements io.debezium.server.iceberg.converter
         return switch (fieldTypeName) {
           case "io.debezium.data.Uuid" -> Types.UUIDType.get();
           case "io.debezium.time.IsoDate" -> Types.DateType.get();
-          case "io.debezium.time.IsoTimestamp" -> Types.TimestampType.withoutZone();
-          case "io.debezium.time.ZonedTimestamp" -> Types.TimestampType.withZone();
+          // strings do not tell the precision of the source column, so all of them can have
+          // nanoseconds
+          case "io.debezium.time.IsoTimestamp" ->
+              DateTimeUtils.timestampType(config.iceberg(), false);
+          case "io.debezium.time.ZonedTimestamp" ->
+              DateTimeUtils.timestampType(config.iceberg(), true);
           // NOTE: Time type is disable for the moment, it's not supported by spark
           // case "io.debezium.time.IsoTime" -> Types.TimeType.get();
           // case "io.debezium.time.ZonedTime" -> Types.TimeType.get();
