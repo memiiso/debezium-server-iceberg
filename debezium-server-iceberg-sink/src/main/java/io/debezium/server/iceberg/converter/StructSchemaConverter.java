@@ -370,11 +370,14 @@ public class StructSchemaConverter implements SchemaConverter {
         if (fieldName != null && DebeziumConfig.TS_MS_FIELDS.contains(fieldName)) {
           return Types.TimestampType.withZone();
         }
+        if (io.debezium.time.NanoTimestamp.SCHEMA_NAME.equals(logicalTypeName)) {
+          // the only numeric timestamp that can have more digits than microseconds
+          return DateTimeUtils.timestampType(config.iceberg(), false);
+        }
         // Handle standard Timestamp logical types
         if (org.apache.kafka.connect.data.Timestamp.LOGICAL_NAME.equals(logicalTypeName)
             || io.debezium.time.Timestamp.SCHEMA_NAME.equals(logicalTypeName)
-            || io.debezium.time.MicroTimestamp.SCHEMA_NAME.equals(logicalTypeName)
-            || io.debezium.time.NanoTimestamp.SCHEMA_NAME.equals(logicalTypeName)) {
+            || io.debezium.time.MicroTimestamp.SCHEMA_NAME.equals(logicalTypeName)) {
           // Debezium's timestamps are typically UTC, hence representable as withoutZone.
           return Types.TimestampType.withoutZone();
         }
@@ -395,13 +398,14 @@ public class StructSchemaConverter implements SchemaConverter {
         }
         if (io.debezium.time.ZonedTimestamp.SCHEMA_NAME.equals(logicalTypeName)) {
           // ZonedTimestamp is string ISO format with offset, maps to Iceberg's timestamptz
-          return Types.TimestampType.withZone();
+          // The string does not tell the precision of the source column, it can have nanoseconds
+          return DateTimeUtils.timestampType(config.iceberg(), true);
         }
         if (io.debezium.time.IsoDate.SCHEMA_NAME.equals(logicalTypeName)) {
           return Types.DateType.get();
         }
         if (io.debezium.time.IsoTimestamp.SCHEMA_NAME.equals(logicalTypeName)) {
-          return Types.TimestampType.withoutZone();
+          return DateTimeUtils.timestampType(config.iceberg(), false);
         }
         // NOTE: Time type is disabled for the moment, it's not supported by spark
         // if (io.debezium.time.ZonedTime.SCHEMA_NAME.equals(logicalTypeName) || ...) { return

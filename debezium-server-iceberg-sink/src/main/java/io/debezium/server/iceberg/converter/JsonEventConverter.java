@@ -355,6 +355,16 @@ public class JsonEventConverter extends AbstractEventConverter implements EventC
         }
         throw new RuntimeException(
             "Failed to convert time value, field: " + field.name() + " value: " + node);
+      case TIMESTAMP_NANO:
+        // metadata fields always have milliseconds, whatever the precision mode is
+        if (node.isNumber() && DebeziumConfig.TS_MS_FIELDS.contains(field.name())) {
+          return DateTimeUtils.timestamptzFromMillis(node.asLong());
+        }
+        // numbers are read according to the precision mode, strings have their own precision
+        Object timestamp = node.isNumber() ? (Object) node.asLong() : node.asText();
+        return ((Types.TimestampNanoType) field.type()).shouldAdjustToUTC()
+            ? convertOffsetDateTime(timestamp, null)
+            : convertLocalDateTime(timestamp, null);
       case TIMESTAMP:
         boolean isTsWithZone = ((Types.TimestampType) field.type()).shouldAdjustToUTC();
         if (node.isNumber()) {

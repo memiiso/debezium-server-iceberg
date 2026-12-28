@@ -31,6 +31,7 @@ When event and key schema information is enabled (`debezium.format.value.schemas
 | `debezium.sink.iceberg.geospatial-types-enabled`             | `false`                                                       | Store geospatial columns as Iceberg v3 `geometry`/`geography` instead of a `{wkb, srid}` struct. See [Geospatial types](#geospatial-types).                                                                                                                                                                                                        |
 | `debezium.sink.iceberg.geometry-crs`                         | `OGC:CRS84`                                                   | CRS of the created Iceberg `geometry` columns: `OGC:CRS84`, `EPSG:<N>` or `srid:0` (unknown CRS). Geography columns always use `OGC:CRS84`.                                                                                                                                                                                                        |
 | `debezium.sink.iceberg.geospatial-allow-missing-srid`        | `false`                                                       | Write geospatial values without SRID (PostGIS SRID 0, MySQL without SRID) with the column CRS instead of failing. See [Geospatial types](#geospatial-types).                                                                                                                                                                                       |
+| `debezium.sink.iceberg.timestamp-ns-enabled`                 | `false`                                                       | Store timestamps that can have more digits than microseconds as Iceberg v3 `timestamp_ns`/`timestamptz_ns` instead of `timestamp`/`timestamptz`. See [Nanosecond timestamps](#nanosecond-timestamps).                                                                                                                                                                                                   |
 | `debezium.sink.iceberg.create-identifier-fields`             | `true`                                                        | When set to `false`, the consumer will create tables without identifier fields. This is useful for scenarios where users want to consume nested events in append-only mode.                                                                                                                                       |
 | `debezium.sink.iceberg.table-mapper`                         | `default-mapper`                                              | Mapping strategy between source table names and their corresponding Iceberg table names. Currently, only `default-mapper` implementation is provided.                                                                                                                                                             |
 | `debezium.sink.iceberg.destination-regexp`                   | ``                                                            | A regular expression used to modify the destination Iceberg table name. This setting allows for combining multiple tables, such as `table_ptt1` and `table_ptt2`, into a single table, `table_combined`.                                                                                                          |
@@ -193,6 +194,23 @@ debezium.sink.iceberg.partition-by=year(event_time),month(event_time)
 debezium.sink.iceberg.partition-by=bucket(user_id, 16)
 ```
 See the [Iceberg documentation](#https://iceberg.apache.org/docs/latest/partitioning/) for more details on partition transforms.
+
+### Nanosecond timestamps
+
+By default timestamps are stored with microseconds, and further digits of the source are cut. With `debezium.sink.iceberg.timestamp-ns-enabled=true` the types that can have more digits are stored with nanoseconds:
+
+| Debezium type                     | Default       | With `timestamp-ns-enabled` |
+|-----------------------------------|---------------|-----------------------------|
+| `io.debezium.time.NanoTimestamp`  | `timestamp`   | `timestamp_ns`              |
+| `io.debezium.time.IsoTimestamp`   | `timestamp`   | `timestamp_ns`              |
+| `io.debezium.time.ZonedTimestamp` | `timestamptz` | `timestamptz_ns`            |
+
+* Requires `format-version` `3`. An existing v2 table must be upgraded first.
+* The string types (`IsoTimestamp`, `ZonedTimestamp`) don't tell the precision of the source column, so all columns of these types use nanoseconds. `MicroTimestamp` and the millisecond types don't change.
+* With the `json` event format `NanoTimestamp` is stored with nanoseconds only when `debezium.source.time.precision.mode` is `nanoseconds`.
+* Enable it before the first run and don't disable it later: Iceberg can't change a column between `timestamp` and `timestamp_ns`, so the schema update of an existing table fails. With `allow-field-addition=false` there is no schema update, and a value for an existing `timestamp` column is cut to microseconds without an error.
+* The type covers the years 1677 to 2262. A value outside of this range, for example `9999-12-31`, stops the consumer.
+* Check your query engine first. For example, Spark doesn't support this type yet.
 
 ### Geospatial types
 

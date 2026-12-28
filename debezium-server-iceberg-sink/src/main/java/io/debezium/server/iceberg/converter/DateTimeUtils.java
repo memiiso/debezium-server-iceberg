@@ -5,6 +5,7 @@
  */
 package io.debezium.server.iceberg.converter;
 
+import io.debezium.server.iceberg.IcebergConfig;
 import io.debezium.time.Conversions;
 import java.sql.Timestamp;
 import java.time.Duration;
@@ -20,11 +21,24 @@ import java.time.temporal.ChronoUnit;
 import java.util.Date;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
+import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
 
 public class DateTimeUtils {
 
   private DateTimeUtils() {}
+
+  /**
+   * The type of timestamps that can have more digits than microseconds. Without the option these
+   * digits are cut.
+   */
+  static Type.PrimitiveType timestampType(IcebergConfig config, boolean withZone) {
+    if (config.timestampNsEnabled()) {
+      return withZone ? Types.TimestampNanoType.withZone() : Types.TimestampNanoType.withoutZone();
+    }
+    return withZone ? Types.TimestampType.withZone() : Types.TimestampType.withoutZone();
+  }
 
   public static Instant toInstantFromNanos(long epochNanos) {
     final long epochSeconds = TimeUnit.NANOSECONDS.toSeconds(epochNanos);

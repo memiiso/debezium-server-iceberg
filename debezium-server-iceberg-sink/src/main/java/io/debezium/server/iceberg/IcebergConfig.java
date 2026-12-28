@@ -3,6 +3,7 @@ package io.debezium.server.iceberg;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
+import io.debezium.DebeziumException;
 import io.quarkus.runtime.annotations.ConfigRoot;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
@@ -123,6 +124,10 @@ public interface IcebergConfig {
   @WithDefault("false")
   boolean geospatialAllowMissingSrid();
 
+  @WithName("debezium.sink.iceberg.timestamp-ns-enabled")
+  @WithDefault("false")
+  boolean timestampNsEnabled();
+
   @WithName("debezium.sink.iceberg.format-version")
   @WithDefault("3")
   String formatVersion();
@@ -134,6 +139,25 @@ public interface IcebergConfig {
   @WithName("debezium.sink.iceberg.multi-table-transaction")
   @WithDefault("false")
   boolean multiTableTransaction();
+
+  /** Iceberg has nanosecond types since format version 3, so fail at startup and not later. */
+  default void validateTimestampNs() {
+    if (!timestampNsEnabled()) {
+      return;
+    }
+    int formatVersion;
+    try {
+      formatVersion = Integer.parseInt(formatVersion());
+    } catch (NumberFormatException e) {
+      throw new DebeziumException(
+          "invalid debezium.sink.iceberg.format-version: " + formatVersion(), e);
+    }
+    if (formatVersion < 3) {
+      throw new DebeziumException(
+          "debezium.sink.iceberg.timestamp-ns-enabled requires"
+              + " debezium.sink.iceberg.format-version 3 or later");
+    }
+  }
 
   /** Gets the partitionBy value for a given table, falling back to global if not specified. */
   default List<String> partitionByForTable(String destination) {
